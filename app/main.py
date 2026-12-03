@@ -5,22 +5,28 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
-from app.engines.base import AudioCueProducer, VoiceDesignProducer, VoiceProducer
+from app.engines.base import (
+    AudioCueProducer,
+    ImageProducer,
+    VoiceDesignProducer,
+    VoiceProducer,
+)
 from app.engines.manager import engine_manager
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
-    title="Audio Inference Service",
-    version="1.6.0",
+    title="Multimodal Inference Service",
+    version="1.7.0",
     description=(
-        "Multi-engine audio synthesis microservice "
-        "(Audio, Voice Cloning, Voice Design)"
+        "Multi-engine synthesis microservice "
+        "(Audio, Voice Cloning, Voice Design, Image Generation)"
     ),
 )
 
 MAX_AUDIO_DURATION_SECONDS = 300.0
 SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".flac"}
+SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
 # --- DTOs ---
@@ -128,6 +134,56 @@ class RenderVoiceDesignRequest(BaseModel):
         default=None,
         description="Seed; -1 or null = random. Different seeds yield different voices.",
     )
+
+
+class RenderImageRequest(BaseModel):
+    engine_name: str = Field(
+        default="flux3-klein",
+        description="Image generation engine. Available engines are derived dynamically.",
+    )
+    prompt: str = Field(
+        ..., min_length=1, description="Detailed scene caption or edit instruction"
+    )
+    output_file_path: str = Field(
+        ..., description="Target image file path (.png, .jpg, .jpeg, or .webp)"
+    )
+    width: int = Field(
+        default=1344,
+        ge=64,
+        le=4096,
+        description="Output width in pixels (must be a multiple of 64)",
+    )
+    height: int = Field(
+        default=768,
+        ge=64,
+        le=4096,
+        description="Output height in pixels (must be a multiple of 64)",
+    )
+    steps: int = Field(
+        default=8, ge=1, le=100, description="Denoising inference steps"
+    )
+    cfg_scale: float = Field(
+        default=1.0, ge=0.1, le=20.0, description="Guidance scale"
+    )
+    reference_image_paths: list[str] | None = Field(
+        default=None,
+        description="Optional list of absolute reference image paths for editing/composition",
+    )
+    seed: int | None = Field(
+        default=None, description="Seed; -1 or null = random"
+    )
+
+    @field_validator("output_file_path")
+    @classmethod
+    def validate_output_path(cls, v: str) -> str:
+        p = Path(v)
+        if not p.is_absolute():
+            raise ValueError("output_file_path must be an absolute path")
+        if p.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(
+                "output_file_path must end with .png, .jpg, .jpeg, or .webp"
+            )
+        return v
 
 
 class RenderResponse(BaseModel):
@@ -261,6 +317,40 @@ def render_voice_design(request: RenderVoiceDesignRequest):
     except Exception as exc:
         logger.exception(
             "Unhandled error during voice design rendering (engine='%s')",
+            request.engine_name,
+        )
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/render_image", response_model=RenderResponse)
+def render_image(request: RenderImageRequest):
+    try:
+        available_engines = engine_manager.get_engines_by_interface(ImageProducer)
+        if request.engine_name not in available_engines:
+            raise ValueError(
+                f"Unsupported image generation engine '{request.engine_name}'. "
+                f"Available: {', '.join(available_engines)}"
+            )
+
+        engine = engine_manager.get_engine_by_type(
+            request.engine_name, ImageProducer
+        )
+        saved_path = engine.generate_image(
+            prompt=request.prompt,
+            output_file_path=request.output_file_path,
+            width=request.width,
+            height=request.height,
+            steps=request.steps,
+            cfg_scale=request.cfg_scale,
+            reference_image_paths=request.reference_image_paths,
+            seed=request.seed,
+        )
+        return RenderResponse(status="success", file_path=saved_path)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.exception(
+            "Unhandled error during image rendering (engine='%s')",
             request.engine_name,
         )
         raise HTTPException(status_code=500, detail=str(exc))

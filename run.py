@@ -2,6 +2,7 @@
 import sys
 
 os.environ["TORCHDYNAMO_DISABLE"] = "1"
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:256")
 
 import uvicorn
 

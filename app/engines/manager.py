@@ -1,9 +1,8 @@
-﻿from typing import Dict, Type, TypeVar, List
+﻿from typing import Dict, List, Type, TypeVar
 
-from app.engines.base import (
-    BaseInferenceEngine,
-)
+from app.engines.base import BaseInferenceEngine
 from app.engines.breeze import BreezeEngine
+from app.engines.flux3_klein import Flux3KleinEngine
 from app.engines.omnivoice import OmniVoiceEngine
 from app.engines.stable_audio import StableAudioEngine
 from app.engines.tangoflux import TangoFluxEngine
@@ -20,6 +19,7 @@ class EngineManager:
             "tangoflux": TangoFluxEngine(),
             "breeze": BreezeEngine(),
             "omnivoice": OmniVoiceEngine(),
+            "flux3-klein": Flux3KleinEngine(),
         }
 
     def get_engine_by_type(self, engine_name: str, expected_type: Type[T]) -> T:

@@ -8,7 +8,7 @@ import torch
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Local Audio Inference Service"
+        description="Local Audio & Image Inference Service"
     )
     default_base = Path(__file__).resolve().parent.parent
     default_cache = default_base / "models"
@@ -59,10 +59,8 @@ def _resolve_models_dir(raw_cache_dir: str) -> Path:
 
     models_dir = Path(clean_cache_dir).resolve()
 
-    # On Windows, the drive root must already exist; mkdir(parents=True)
-    # cannot create it. Fail with context if it does not.
     if os.name == "nt":
-        drive = models_dir.drive  # e.g. "E:" or "\\\\server\\share"
+        drive = models_dir.drive
         if drive and not Path(drive + os.sep).exists():
             raise RuntimeError(
                 f"Cannot use --cache-dir '{models_dir}': drive "
@@ -100,6 +98,16 @@ class Settings:
         self.BREEZE_MODEL_PATH: Path = self.MODELS_DIR / "breeze-tts-2"
 
         self.OMNIVOICE_MODEL_PATH: Path = self.MODELS_DIR / "omnivoice"
+
+        self.FLUX3_MODEL_DIR: Path = self.MODELS_DIR / "flux3-klein"
+        self.FLUX3_REPO_ID: str = "black-forest-labs/flux-3-image-klein-comfy"
+        self.FLUX3_UNET_HF_PATH: str = "diffusion_models/flux3-image-klein-int8-convrot.safetensors"
+        self.FLUX3_TEXT_ENCODER_HF_PATH: str = "text_encoders/qwen3vl_4b_int8_convrot.safetensors"
+        self.FLUX3_VAE_HF_PATH: str = "vae/flux2-vae.safetensors"
+
+        self.FLUX3_UNET_FILENAME: str = "flux3-image-klein-int8-convrot.safetensors"
+        self.FLUX3_TEXT_ENCODER_FILENAME: str = "qwen3vl_4b_int8_convrot.safetensors"
+        self.FLUX3_VAE_FILENAME: str = "flux2-vae.safetensors"
 
         os.environ["HF_HOME"] = str(self.MODELS_DIR)
         os.environ["HUGGINGFACE_HUB_CACHE"] = str(self.MODELS_DIR)
