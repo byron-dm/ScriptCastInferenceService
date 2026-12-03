@@ -1,15 +1,13 @@
-﻿import os
-import tempfile
-import threading
+﻿import threading
 from pathlib import Path
 
+import importlib
 import numpy as np
-import soundfile as sf
 import torch
 
 from app.config import settings
 from app.engines.base import BaseInferenceEngine, VoiceProducer
-from app.utils.io_utils import prepare_output_path
+from app.utils.io_utils import prepare_output_path, write_audio_atomically
 from app.utils.seeding import isolated_seed
 
 # OmniVoice language names as expected by model.generate().
@@ -55,14 +53,14 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
                 )
 
             try:
-                from omnivoice import OmniVoice
+                omnivoice_mod = importlib.import_module("omnivoice")
             except ImportError as exc:
                 raise ImportError(
                     f"Failed to import OmniVoice. Ensure it is installed "
                     f"in the active environment: {exc}"
                 ) from exc
 
-            self._model = OmniVoice.from_pretrained(
+            self._model = omnivoice_mod.OmniVoice.from_pretrained(
                 str(model_path),
                 device_map=self._device,
                 dtype=torch.float16 if self._device == "cuda" else torch.float32,
@@ -73,28 +71,6 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
             self._model = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-
-    @staticmethod
-    def _atomic_write(dest_path: Path, data: np.ndarray, samplerate: int) -> None:
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(dest_path.parent),
-            prefix=f".{dest_path.stem}.",
-            suffix=dest_path.suffix,
-        )
-        os.close(fd)
-        try:
-            sf.write(
-                file=tmp_name,
-                data=data,
-                samplerate=samplerate,
-                format="WAV" if dest_path.suffix.lower() == ".wav" else "FLAC",
-                subtype="PCM_16",
-            )
-            os.replace(tmp_name, dest_path)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
 
     def generate_voice(
             self,
@@ -169,9 +145,8 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
             audio_np = np.clip(audio_np, -1.0, 1.0)
 
             # Read sample rate from the model if available, otherwise fallback.
-            # (The old code hardcoded 24000).
             sample_rate = getattr(self._model, "sample_rate", 24000)
 
-            self._atomic_write(dest_path, audio_np, samplerate=sample_rate)
+            write_audio_atomically(dest_path, audio_np, samplerate=sample_rate)
 
         return str(dest_path)

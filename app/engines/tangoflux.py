@@ -1,15 +1,12 @@
-﻿import os
-import tempfile
-import threading
-from pathlib import Path
+﻿import threading
 
+import importlib
 import numpy as np
-import soundfile as sf
 import torch
 
 from app.config import settings
 from app.engines.base import AudioCueProducer, BaseInferenceEngine
-from app.utils.io_utils import prepare_output_path
+from app.utils.io_utils import prepare_output_path, write_audio_atomically
 from app.utils.seeding import isolated_seed
 
 
@@ -44,7 +41,7 @@ class TangoFluxEngine(BaseInferenceEngine, AudioCueProducer):
                 return
 
             try:
-                from tangoflux import TangoFluxInference
+                tangoflux_mod = importlib.import_module("tangoflux")
             except ImportError as exc:
                 raise ImportError(
                     f"Failed to import TangoFlux. Ensure it is installed: "
@@ -52,37 +49,15 @@ class TangoFluxEngine(BaseInferenceEngine, AudioCueProducer):
                     f"Original error: {exc}"
                 ) from exc
 
-            # TangoFlux handles device placement internally via accelerate,
-            # but we can hint it by setting the default device if needed.
-            self._model = TangoFluxInference(name=self.model_id)
+                # TangoFlux handles device placement internally via accelerate,
+                # but we can hint it by setting the default device if needed.
+            self._model = tangoflux_mod.TangoFluxInference(name=self.model_id)
 
     def unload_model(self) -> None:
         with self._lock:
             self._model = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-
-    @staticmethod
-    def _atomic_write(dest_path: Path, data: np.ndarray, samplerate: int) -> None:
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(dest_path.parent),
-            prefix=f".{dest_path.stem}.",
-            suffix=dest_path.suffix,
-        )
-        os.close(fd)
-        try:
-            sf.write(
-                file=tmp_name,
-                data=data,
-                samplerate=samplerate,
-                format="WAV" if dest_path.suffix.lower() == ".wav" else "FLAC",
-                subtype="PCM_16",
-            )
-            os.replace(tmp_name, dest_path)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
 
     def generate_cue(
             self,
@@ -146,6 +121,6 @@ class TangoFluxEngine(BaseInferenceEngine, AudioCueProducer):
                 audio_np = audio_np / max_val
             audio_np = np.clip(audio_np, -1.0, 1.0)
 
-            self._atomic_write(dest_path, audio_np, samplerate=self.SAMPLE_RATE)
+            write_audio_atomically(dest_path, audio_np, samplerate=self.SAMPLE_RATE)
 
         return str(dest_path)

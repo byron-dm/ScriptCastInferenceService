@@ -209,11 +209,6 @@ def render_voice_clone(request: RenderVoiceCloneRequest):
                 f"Available: {', '.join(available_engines)}"
             )
 
-        if request.engine_name == "breeze" and not request.reference_text:
-            raise ValueError(
-                "reference_text is required when engine_name is 'breeze'"
-            )
-
         engine = engine_manager.get_engine_by_type(
             request.engine_name, VoiceProducer
         )

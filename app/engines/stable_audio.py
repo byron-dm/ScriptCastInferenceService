@@ -1,11 +1,7 @@
-﻿import os
-import tempfile
-import threading
-from pathlib import Path
+﻿import threading
 
 from einops import rearrange
 import numpy as np
-import soundfile as sf
 from stable_audio_tools import get_pretrained_model
 from stable_audio_tools.inference.generation import (
     generate_diffusion_cond_inpaint,
@@ -14,7 +10,7 @@ import torch
 
 from app.config import settings
 from app.engines.base import AudioCueProducer, BaseInferenceEngine
-from app.utils.io_utils import prepare_output_path
+from app.utils.io_utils import prepare_output_path, write_audio_atomically
 from app.utils.seeding import isolated_seed
 
 # Samplers supported by stable-audio-tools (not the ComfyUI ones).
@@ -62,34 +58,6 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
             self._model_config = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-
-    @staticmethod
-    def _atomic_write(
-        dest_path: Path,
-        data: np.ndarray,
-        samplerate: int,
-        output_format: str,
-    ) -> None:
-        """Write to a temp file and os.replace (atomic on the same FS)."""
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(dest_path.parent),
-            prefix=f".{dest_path.stem}.",
-            suffix=dest_path.suffix,
-        )
-        os.close(fd)
-        try:
-            sf.write(
-                file=tmp_name,
-                data=data,
-                samplerate=samplerate,
-                format=output_format,
-                subtype="PCM_16",
-            )
-            os.replace(tmp_name, dest_path)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
 
     def generate_cue(
         self,
@@ -174,14 +142,10 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
             audio_np: np.ndarray = output.cpu().numpy().T
 
             # 5) Write atomically.
-            ext = dest_path.suffix.lower()
-            output_format = "FLAC" if ext == ".flac" else "WAV"
-
-            self._atomic_write(
+            write_audio_atomically(
                 dest_path=dest_path,
                 data=audio_np,
                 samplerate=sample_rate,
-                output_format=output_format,
             )
 
         # 6) Return exactly the path the client requested.

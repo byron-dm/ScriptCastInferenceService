@@ -1,5 +1,9 @@
 ﻿import os
 from pathlib import Path
+import tempfile
+
+import numpy as np
+import soundfile as sf
 
 
 SUPPORTED_EXTENSIONS = frozenset({".wav", ".flac"})
@@ -42,3 +46,34 @@ def prepare_output_path(output_file_path: str) -> Path:
         raise ValueError(f"Existing file is not writable: {dest_path}")
 
     return dest_path
+
+
+def write_audio_atomically(
+    dest_path: Path,
+    data: np.ndarray,
+    samplerate: int,
+    output_format: str | None = None,
+) -> None:
+    """Write audio data to a temporary file and atomically replace destination."""
+    resolved_format = output_format or (
+        "FLAC" if dest_path.suffix.lower() == ".flac" else "WAV"
+    )
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dest_path.parent),
+        prefix=f".{dest_path.stem}.",
+        suffix=dest_path.suffix,
+    )
+    os.close(fd)
+    try:
+        sf.write(
+            file=tmp_name,
+            data=data,
+            samplerate=samplerate,
+            format=resolved_format,
+            subtype="PCM_16",
+        )
+        os.replace(tmp_name, dest_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
