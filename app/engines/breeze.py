@@ -2,12 +2,11 @@
 import json
 import logging
 import os
+from pathlib import Path
 import queue
-import random
 import subprocess
 import sys
 import threading
-from pathlib import Path
 
 from app.config import settings
 from app.engines.base import (
@@ -16,6 +15,7 @@ from app.engines.base import (
     VoiceProducer,
 )
 from app.utils.io_utils import prepare_output_path
+from app.utils.seeding import resolve_seed
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +27,7 @@ WORKER_REQUEST_TIMEOUT_S = 600.0
 
 
 class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
-    """Breeze TTS 2 engine backed by a persistent worker subprocess.
-
-    The worker loads the runtime once and serves requests over NDJSON on
-    stdin/stdout. It reuses Breeze's modules directly (without importing or
-    modifying breeze-tts/infer.py), so the upstream CLI is untouched.
-    """
+    """Breeze TTS 2 engine backed by a persistent worker subprocess."""
 
     def __init__(self, model_path: str | None = None) -> None:
         self._model_path: str = model_path or str(settings.BREEZE_MODEL_PATH)
@@ -46,8 +41,6 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
     @property
     def is_loaded(self) -> bool:
         return self._worker is not None and self._worker.poll() is None
-
-    # --- lifecycle -------------------------------------------------------
 
     def load_model(self) -> None:
         if self.is_loaded:
@@ -82,8 +75,6 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
         with self._lock:
             self._shutdown_worker()
 
-    # --- worker plumbing -------------------------------------------------
-
     def _start_worker(self, model_path: Path, code_root: Path) -> None:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
@@ -98,7 +89,7 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=None,  # inherit; diagnostics go to the service's stderr
+            stderr=None,
             cwd=str(code_root),
             env=env,
             text=True,
@@ -157,7 +148,6 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
 
     @staticmethod
     def _read_response(worker: subprocess.Popen, timeout_s: float) -> dict:
-        """Read a single NDJSON line from worker stdout with a hard timeout."""
         assert worker.stdout is not None
         result_queue: queue.Queue[str | BaseException] = queue.Queue(maxsize=1)
 
@@ -165,8 +155,8 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
             try:
                 line = worker.stdout.readline()  # type: ignore[union-attr]
                 result_queue.put(line)
-            except BaseException as exc:
-                result_queue.put(exc)
+            except BaseException as read_error:
+                result_queue.put(read_error)
 
         reader_thread = threading.Thread(target=_reader, daemon=True)
         reader_thread.start()
@@ -197,7 +187,6 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
             ) from exc
 
     def _restart_worker(self) -> None:
-        """Forcefully terminate a hung/dead worker and spawn a fresh instance."""
         logger.warning("Restarting Breeze worker subprocess...")
         with self._lock:
             old_worker = self._worker
@@ -229,8 +218,6 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
                 "and the worker was restarted."
             )
         except (BrokenPipeError, OSError, RuntimeError) as exc:
-            # If the worker crashed or broke the pipe, reset it so the next
-            # request can recover cleanly instead of failing permanently.
             if not self.is_loaded:
                 logger.warning("Breeze worker died during request; cleaning up.")
                 with self._lock:
@@ -241,15 +228,19 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
                 f"Breeze worker communication failed: {exc}"
             ) from exc
 
-    # --- validation ------------------------------------------------------
-
-    @staticmethod
-    def _resolve_seed(seed: int | None) -> int:
-        if seed is None or seed == -1:
-            return random.randint(0, 2**32 - 1)
-        return seed
-
-    # --- public API ------------------------------------------------------
+    def _run_generation(self, dest_path: Path, args: dict) -> str:
+        with self._infer_lock:
+            response = self._request({"cmd": "generate", "args": args})
+            if not response.get("ok"):
+                raise RuntimeError(
+                    f"Breeze inference failed: {response.get('error', 'unknown')}"
+                )
+            file_path = response.get("file_path")
+            if not file_path or not Path(str(file_path)).is_file():
+                raise RuntimeError(
+                    f"Breeze reported success but no file was written to {dest_path}"
+                )
+        return str(dest_path)
 
     def generate_voice(
         self,
@@ -260,7 +251,7 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
         instruction: str | None = None,
         cfg_scale: float = 4.0,
         speed: float = 1.0,
-        language: str | None = None,  # ignored by Breeze
+        language: str | None = None,
         seed: int | None = None,
     ) -> str:
         if not text or not text.strip():
@@ -302,7 +293,6 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
         )
 
         dest_path = prepare_output_path(output_file_path)
-
         args = {
             "text": text,
             "output_file_path": str(dest_path),
@@ -310,22 +300,9 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
             "reference_text": reference_text,
             "instruction": instruction,
             "cfg_scale": effective_cfg_scale,
-            "seed": self._resolve_seed(seed),
+            "seed": resolve_seed(seed),
         }
-
-        with self._infer_lock:
-            response = self._request({"cmd": "generate", "args": args})
-            if not response.get("ok"):
-                raise RuntimeError(
-                    f"Breeze inference failed: {response.get('error', 'unknown')}"
-                )
-            file_path = response.get("file_path")
-            if not file_path or not Path(str(file_path)).is_file():
-                raise RuntimeError(
-                    f"Breeze reported success but no file was written to {dest_path}"
-                )
-
-        return str(dest_path)
+        return self._run_generation(dest_path, args)
 
     def generate_voice_design(
         self,
@@ -344,25 +321,11 @@ class BreezeEngine(BaseInferenceEngine, VoiceProducer, VoiceDesignProducer):
             )
 
         dest_path = prepare_output_path(output_file_path)
-
         args = {
             "text": text,
             "instruction": instruction,
             "output_file_path": str(dest_path),
             "cfg_scale": cfg_scale,
-            "seed": self._resolve_seed(seed),
+            "seed": resolve_seed(seed),
         }
-
-        with self._infer_lock:
-            response = self._request({"cmd": "generate", "args": args})
-            if not response.get("ok"):
-                raise RuntimeError(
-                    f"Breeze inference failed: {response.get('error', 'unknown')}"
-                )
-            file_path = response.get("file_path")
-            if not file_path or not Path(str(file_path)).is_file():
-                raise RuntimeError(
-                    f"Breeze reported success but no file was written to {dest_path}"
-                )
-
-        return str(dest_path)
+        return self._run_generation(dest_path, args)

@@ -1,12 +1,11 @@
 ﻿import importlib
 import logging
 from pathlib import Path
-import random
 import shutil
 import threading
 from typing import Any
 
-from PIL import Image
+from safetensors import safe_open
 from safetensors.torch import load_file
 import torch
 
@@ -19,9 +18,13 @@ from app.engines.flux3_klein.flux3_klein_arch import (
 from app.utils.convrot_quant import load_comfy_quant_checkpoint
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
+    load_reference_images,
     prepare_output_path,
+    validate_image_dimensions,
     write_image_atomically,
 )
+from app.utils.seeding import resolve_seed
+from app.utils.upscale import maybe_upscale_image
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +33,6 @@ def _convert_comfy_flux2_vae_to_diffusers(
     sd: dict[str, torch.Tensor],
     target_keys: set[str],
 ) -> dict[str, torch.Tensor]:
-    """Invert ComfyUI diffusers_convert.py mapping so AutoencoderKLFlux2 loads 100% of weights."""
     if any(k.startswith("encoder.down_blocks.") for k in sd):
         return sd
 
@@ -100,8 +102,9 @@ def _convert_comfy_flux2_vae_to_diffusers(
 
     return converted
 
+
 def _rebuild_rope_modules(model: torch.nn.Module) -> None:
-    """Recrea los rotary embeddings (su inv_freq no está en el checkpoint y queda basura tras to_empty)."""
+    # Rotary inv_freq buffers are omitted from checkpoints and left uninitialized after to_empty().
     for parent in model.modules():
         for name, child in list(parent.named_children()):
             if hasattr(child, "inv_freq") and hasattr(child, "config"):
@@ -111,6 +114,7 @@ def _rebuild_rope_modules(model: torch.nn.Module) -> None:
                     new_mod = type(child)(child.config)
                 setattr(parent, name, new_mod)
                 logger.info("Rotary rebuilt: %s.%s", type(parent).__name__, name)
+
 
 class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
     """FLUX 3 Image Klein INT8-ConvRot engine running natively in Python 3.10."""
@@ -142,22 +146,22 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
         )
 
     def _download_from_subfolder(self, hf_hub: Any, hf_path: str, dest_path: Path) -> None:
-        """Download a file from an HF repo subfolder and place it directly at dest_path."""
         if dest_path.is_file() and dest_path.stat().st_size > 0:
             return
 
         logger.info("Downloading %s -> %s...", hf_path, dest_path)
         staging_dir = self._model_dir / ".hf_staging"
-        downloaded = hf_hub.hf_hub_download(
-            repo_id=self.COMFY_REPO_ID,
-            filename=hf_path,
-            local_dir=str(staging_dir),
-        )
-        shutil.move(downloaded, str(dest_path))
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        try:
+            downloaded = hf_hub.hf_hub_download(
+                repo_id=self.COMFY_REPO_ID,
+                filename=hf_path,
+                local_dir=str(staging_dir),
+            )
+            shutil.move(downloaded, str(dest_path))
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     def _ensure_artifacts(self) -> tuple[Path, Path, Path]:
-        """Download missing INT8-ConvRot / VAE checkpoints into MODELS_DIR/flux3-klein."""
         self._model_dir.mkdir(parents=True, exist_ok=True)
         unet_path = self._model_dir / settings.FLUX3_UNET_FILENAME
         te_path = self._model_dir / settings.FLUX3_TEXT_ENCODER_FILENAME
@@ -185,7 +189,7 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
 
             dtype = torch.bfloat16 if self._device == "cuda" else torch.float32
 
-            # 1) Text encoder Qwen3-VL-4B INT8-ConvRot
+            # 1) Qwen3-VL-4B INT8-ConvRot text encoder
             logger.info("Loading Qwen3-VL-4B INT8-ConvRot text encoder...")
             te_config = transformers_mod.AutoConfig.from_pretrained(
                 self.QWEN3VL_CONFIG_ID
@@ -200,23 +204,21 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                 device="cpu",
                 default_dtype=dtype,
             )
-            # El inv_freq del rotary no está en el checkpoint: hay que reconstruirlo
             _rebuild_rope_modules(text_encoder)
             meta_left = [
                 n
                 for n, t in list(text_encoder.named_parameters())
-                            + list(text_encoder.named_buffers())
+                + list(text_encoder.named_buffers())
                 if t.is_meta
             ]
             if meta_left:
-                raise RuntimeError(f"Text encoder tiene tensores meta: {meta_left[:10]}")
+                raise RuntimeError(f"Text encoder has uninitialized meta tensors: {meta_left[:10]}")
 
             tokenizer = transformers_mod.AutoTokenizer.from_pretrained(
                 self.QWEN3VL_CONFIG_ID
             )
 
-            # 2) Transformer FLUX 3 Klein (INT8-ConvRot)
-            from safetensors import safe_open
+            # 2) FLUX 3 Klein INT8-ConvRot transformer
             with safe_open(str(unet_path), framework="pt", device="cpu") as f:
                 has_flow_map = any("ref_time_in" in k for k in f.keys())
                 has_fused_qkv = any(".qkv." in k for k in f.keys())
@@ -233,7 +235,7 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                 default_dtype=dtype,
             )
 
-            # 3) VAE FLUX 2 en float32, con conversión de claves ComfyUI -> Diffusers
+            # 3) FLUX 2 VAE in float32 with ComfyUI -> Diffusers key mapping
             logger.info("Loading FLUX 2 VAE...")
             vae_cls = getattr(
                 diffusers_mod,
@@ -274,51 +276,6 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    @classmethod
-    def _validate_dimensions(cls, width: int, height: int) -> None:
-        if width < cls.DIMENSION_MINIMUM or height < cls.DIMENSION_MINIMUM:
-            raise ValueError(
-                f"width and height must be at least {cls.DIMENSION_MINIMUM}. "
-                f"Received {width}x{height}."
-            )
-        if width % cls.DIMENSION_MULTIPLE != 0 or height % cls.DIMENSION_MULTIPLE != 0:
-            raise ValueError(
-                f"width and height must be multiples of {cls.DIMENSION_MULTIPLE}. "
-                f"Received {width}x{height}."
-            )
-
-    @classmethod
-    def _load_reference_images(
-        cls, reference_image_paths: list[str] | None
-    ) -> list[Image.Image]:
-        if not reference_image_paths:
-            return []
-
-        if len(reference_image_paths) > cls.MAX_REFERENCE_IMAGES:
-            raise ValueError(
-                f"FLUX 3 Image Klein supports at most {cls.MAX_REFERENCE_IMAGES} "
-                f"reference images. Received {len(reference_image_paths)}."
-            )
-
-        images: list[Image.Image] = []
-        for raw_path in reference_image_paths:
-            img_path = Path(raw_path)
-            if not img_path.is_absolute():
-                raise ValueError(
-                    f"Reference image path must be absolute: {raw_path}"
-                )
-            if not img_path.is_file():
-                raise ValueError(f"Reference image not found: {raw_path}")
-            with Image.open(img_path) as opened:
-                images.append(opened.convert("RGB"))
-        return images
-
-    @staticmethod
-    def _resolve_seed(seed: int | None) -> int:
-        if seed is None or seed == -1:
-            return random.randint(0, 2**32 - 1)
-        return seed
-
     def generate_image(
         self,
         prompt: str,
@@ -337,12 +294,16 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
         if not prompt or not prompt.strip():
             raise ValueError("prompt cannot be empty")
 
-        self._validate_dimensions(width, height)
+        validate_image_dimensions(
+            width, height, self.DIMENSION_MINIMUM, self.DIMENSION_MULTIPLE
+        )
         dest_path = prepare_output_path(
             output_file_path,
             allowed_extensions=SUPPORTED_IMAGE_EXTENSIONS,
         )
-        ref_images = self._load_reference_images(reference_image_paths)
+        ref_images = load_reference_images(
+            reference_image_paths, self.MAX_REFERENCE_IMAGES
+        )
 
         with self._infer_lock:
             if not self.is_loaded:
@@ -356,7 +317,7 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
             ):
                 raise RuntimeError("FLUX 3 Klein components not loaded")
 
-            resolved_seed = self._resolve_seed(seed)
+            resolved_seed = resolve_seed(seed)
             logger.info(
                 "FLUX 3 Klein INT8-ConvRot: size=%dx%d steps=%d cfg=%s refs=%d seed=%d",
                 width,
@@ -383,23 +344,14 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                     device=self._device,
                 )
 
-            # Apply conditional post-generation upscale cleanly via utility
-            if upscale:
-                if upscale_width is None or upscale_height is None:
-                    logger.warning(
-                        "Upscale is requested but upscale_width or upscale_height is missing. "
-                        "Skipping upscale and returning base generated image."
-                    )
-                else:
-                    from app.utils.upscale import apply_image_upscale
-                    image = apply_image_upscale(
-                        image=image,
-                        models_dir=settings.MODELS_DIR,
-                        upscale_width=upscale_width,
-                        upscale_height=upscale_height,
-                        device=self._device,
-                    )
-
+            image = maybe_upscale_image(
+                image=image,
+                upscale=upscale,
+                upscale_width=upscale_width,
+                upscale_height=upscale_height,
+                models_dir=settings.MODELS_DIR,
+                device=self._device,
+            )
             write_image_atomically(dest_path, image)
 
         return str(dest_path)

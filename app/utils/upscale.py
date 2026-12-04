@@ -13,7 +13,6 @@ SUPPORTED_UPSCALE_EXTENSIONS = (".pth", ".safetensors")
 
 
 def _resolve_model_path(models_dir: Path, model_filename: str | None) -> Path:
-    """Resolves the target upscale model path or falls back to the first available checkpoint."""
     upscalers_dir = models_dir / "upscalers"
     upscalers_dir.mkdir(parents=True, exist_ok=True)
 
@@ -41,7 +40,6 @@ def _resolve_model_path(models_dir: Path, model_filename: str | None) -> Path:
 
 
 def _load_upscale_descriptor(model_path: Path, device: str) -> ImageModelDescriptor:
-    """Loads any supported super-resolution architecture via Spandrel."""
     loader = ModelLoader(device=torch.device("cpu"))
     descriptor = loader.load_from_file(str(model_path))
 
@@ -57,12 +55,11 @@ def _load_upscale_descriptor(model_path: Path, device: str) -> ImageModelDescrip
 
 
 def _tiled_upscale(
-        descriptor: ImageModelDescriptor,
-        img_tensor: torch.Tensor,
-        tile_size: int = 512,
-        tile_overlap: int = 32,
+    descriptor: ImageModelDescriptor,
+    img_tensor: torch.Tensor,
+    tile_size: int = 512,
+    tile_overlap: int = 32,
 ) -> torch.Tensor:
-    """Runs forward inference in overlapping tiles using the model's native scale factor."""
     batch, channel, height, width = img_tensor.shape
     scale = descriptor.scale
     output_shape = (batch, channel, height * scale, width * scale)
@@ -102,14 +99,14 @@ def _tiled_upscale(
 
 
 def apply_image_upscale(
-        image: Image.Image,
-        models_dir: Path,
-        upscale_width: int,
-        upscale_height: int,
-        model_filename: str | None = "4x-UltraSharp.pth",
-        device: str = "cuda",
+    image: Image.Image,
+    models_dir: Path,
+    upscale_width: int,
+    upscale_height: int,
+    model_filename: str | None = "4x-UltraSharp.pth",
+    device: str = "cuda",
 ) -> Image.Image:
-    """Applies a neural upscale pass via Spandrel followed by Lanczos resize if needed."""
+    """Apply a tiled super-resolution pass via Spandrel followed by Lanczos resize if needed."""
     model_path = _resolve_model_path(models_dir, model_filename)
     logger.info("Loading neural upscale model from %s", model_path)
 
@@ -154,3 +151,29 @@ def apply_image_upscale(
         upscale_height,
     )
     return large_img.resize((upscale_width, upscale_height), Image.Resampling.LANCZOS)
+
+
+def maybe_upscale_image(
+    image: Image.Image,
+    upscale: bool,
+    upscale_width: int | None,
+    upscale_height: int | None,
+    models_dir: Path,
+    device: str,
+) -> Image.Image:
+    """Conditionally upscale image when enabled and target dimensions are provided."""
+    if not upscale:
+        return image
+    if upscale_width is None or upscale_height is None:
+        logger.warning(
+            "Upscale requested but upscale_width or upscale_height is missing. "
+            "Returning base generated image."
+        )
+        return image
+    return apply_image_upscale(
+        image=image,
+        models_dir=models_dir,
+        upscale_width=upscale_width,
+        upscale_height=upscale_height,
+        device=device,
+    )

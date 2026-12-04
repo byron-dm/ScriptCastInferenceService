@@ -1,12 +1,10 @@
 ﻿import importlib
 import logging
 from pathlib import Path
-import random
 import shutil
 import threading
 from typing import Any
 
-from PIL import Image
 import torch
 
 from app.config import settings
@@ -16,9 +14,13 @@ from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder, Qwen3VLVisio
 from app.engines.qwen_image.vae import QwenImageVAE
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
+    load_reference_images,
     prepare_output_path,
+    validate_image_dimensions,
     write_image_atomically,
 )
+from app.utils.seeding import resolve_seed
+from app.utils.upscale import maybe_upscale_image
 
 logger = logging.getLogger(__name__)
 
@@ -169,46 +171,6 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    @classmethod
-    def _validate_image_inputs(
-        cls,
-        width: int,
-        height: int,
-        reference_image_paths: list[str] | None,
-    ) -> list[Image.Image]:
-        if width < cls.DIMENSION_MINIMUM or height < cls.DIMENSION_MINIMUM:
-            raise ValueError(
-                f"Qwen Image 2.1 requires dimensions >= {cls.DIMENSION_MINIMUM}px (got {width}x{height})."
-            )
-        if width % cls.DIMENSION_MULTIPLE != 0 or height % cls.DIMENSION_MULTIPLE != 0:
-            raise ValueError(
-                f"Qwen Image 2.1 requires dimensions divisible by {cls.DIMENSION_MULTIPLE} (got {width}x{height})."
-            )
-
-        if not reference_image_paths:
-            return []
-
-        if len(reference_image_paths) > cls.MAX_REFERENCE_IMAGES:
-            raise ValueError(
-                f"Qwen Image 2.1 accepts at most {cls.MAX_REFERENCE_IMAGES} reference images "
-                f"(got {len(reference_image_paths)})."
-            )
-
-        loaded_refs: list[Image.Image] = []
-        for raw_path in reference_image_paths:
-            ref_path = Path(raw_path)
-            if not ref_path.is_absolute():
-                raise ValueError(f"Reference image path must be absolute: {raw_path}")
-            if not ref_path.is_file():
-                raise ValueError(f"Reference image file does not exist: {raw_path}")
-            with Image.open(ref_path) as img:
-                loaded_refs.append(img.convert("RGB"))
-        return loaded_refs
-
-    @staticmethod
-    def _resolve_seed(seed: int | None) -> int:
-        return random.randint(0, 2**32 - 1) if (seed is None or seed == -1) else seed
-
     def generate_image(
         self,
         prompt: str,
@@ -227,7 +189,12 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
         if not prompt or not prompt.strip():
             raise ValueError("prompt cannot be empty")
 
-        ref_images = self._validate_image_inputs(width, height, reference_image_paths)
+        validate_image_dimensions(
+            width, height, self.DIMENSION_MINIMUM, self.DIMENSION_MULTIPLE
+        )
+        ref_images = load_reference_images(
+            reference_image_paths, self.MAX_REFERENCE_IMAGES
+        )
         dest_path = prepare_output_path(
             output_file_path,
             allowed_extensions=SUPPORTED_IMAGE_EXTENSIONS,
@@ -244,7 +211,7 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             ):
                 raise RuntimeError("Qwen Image 2.1 components not loaded")
 
-            resolved_seed = self._resolve_seed(seed)
+            resolved_seed = resolve_seed(seed)
             logger.info(
                 "Qwen Image 2.1 Turbo: size=%dx%d steps=%d cfg=%s refs=%d seed=%d",
                 width,
@@ -272,23 +239,14 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
                     device=self._device,
                 )
 
-            if upscale:
-                if upscale_width is None or upscale_height is None:
-                    logger.warning(
-                        "Upscale requested but upscale_width or upscale_height is missing. "
-                        "Returning base generated image."
-                    )
-                else:
-                    from app.utils.upscale import apply_image_upscale
-
-                    image = apply_image_upscale(
-                        image=image,
-                        models_dir=settings.MODELS_DIR,
-                        upscale_width=upscale_width,
-                        upscale_height=upscale_height,
-                        device=self._device,
-                    )
-
+            image = maybe_upscale_image(
+                image=image,
+                upscale=upscale,
+                upscale_width=upscale_width,
+                upscale_height=upscale_height,
+                models_dir=settings.MODELS_DIR,
+                device=self._device,
+            )
             write_image_atomically(dest_path, image)
 
         return str(dest_path)
