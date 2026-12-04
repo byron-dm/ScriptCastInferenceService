@@ -76,7 +76,6 @@ class ImageProducer(ABC):
     """Contract for text-to-image and image-editing synthesis engines."""
 
     @abstractmethod
-    @abstractmethod
     def generate_image(
             self,
             prompt: str,
@@ -89,5 +88,7 @@ class ImageProducer(ABC):
             seed: int | None = None,
             negative_prompt: str | None = None,
             upscale: bool = False,
+            upscale_width: int | None = None,
+            upscale_height: int | None = None,
     ) -> str:
         pass

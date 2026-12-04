@@ -116,7 +116,7 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
     """FLUX 3 Image Klein INT8-ConvRot engine running natively in Python 3.10."""
 
     MAX_REFERENCE_IMAGES = 10
-    DIMENSION_MULTIPLE = 64
+    DIMENSION_MINIMUM = 512
     COMFY_REPO_ID = settings.FLUX3_REPO_ID
     QWEN3VL_CONFIG_ID = "Qwen/Qwen3-VL-4B-Instruct"
 
@@ -275,14 +275,9 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
 
     @classmethod
     def _validate_dimensions(cls, width: int, height: int) -> None:
-        if width <= 0 or height <= 0:
-            raise ValueError("width and height must be > 0")
-        if (
-            width % cls.DIMENSION_MULTIPLE != 0
-            or height % cls.DIMENSION_MULTIPLE != 0
-        ):
+        if width <= cls.DIMENSION_MINIMUM or height <= cls.DIMENSION_MINIMUM:
             raise ValueError(
-                f"width and height must be multiples of {cls.DIMENSION_MULTIPLE}. "
+                f"width and height must be a minimum of {cls.DIMENSION_MINIMUM}. "
                 f"Received {width}x{height}."
             )
 
@@ -330,6 +325,8 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
         seed: int | None = None,
         negative_prompt: str | None = None,
         upscale: bool = False,
+        upscale_width: int | None = None,
+        upscale_height: int | None = None,
     ) -> str:
         if not prompt or not prompt.strip():
             raise ValueError("prompt cannot be empty")
@@ -380,8 +377,22 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                     device=self._device,
                 )
 
+            # Apply conditional post-generation upscale cleanly via utility
             if upscale:
-                pass  # empty for now
+                if upscale_width is None or upscale_height is None:
+                    logger.warning(
+                        "Upscale is requested but upscale_width or upscale_height is missing. "
+                        "Skipping upscale and returning base generated image."
+                    )
+                else:
+                    from app.utils.upscale import apply_image_upscale
+                    image = apply_image_upscale(
+                        image=image,
+                        models_dir=settings.MODELS_DIR,
+                        upscale_width=upscale_width,
+                        upscale_height=upscale_height,
+                        device=self._device,
+                    )
 
             write_image_atomically(dest_path, image)
 

@@ -145,7 +145,7 @@ class RenderImageRequest(BaseModel):
         ..., min_length=1, description="Detailed scene caption or edit instruction"
     )
     negative_prompt: str | None = Field(
-        default=None, description="Optional negative prompt (ignored by engines without CFG negative conditioning)"
+        default=None, description="Optional negative prompt"
     )
     output_file_path: str = Field(
         ..., description="Target image file path (.png, .jpg, .jpeg, or .webp)"
@@ -154,13 +154,13 @@ class RenderImageRequest(BaseModel):
         default=1344,
         ge=64,
         le=4096,
-        description="Output width in pixels (must be a multiple of 64)",
+        description="Output width in pixels",
     )
     height: int = Field(
         default=768,
         ge=64,
         le=4096,
-        description="Output height in pixels (must be a multiple of 64)",
+        description="Output height in pixels",
     )
     steps: int = Field(
         default=8, ge=1, le=100, description="Denoising inference steps"
@@ -170,13 +170,19 @@ class RenderImageRequest(BaseModel):
     )
     reference_image_paths: list[str] | None = Field(
         default=None,
-        description="Optional list of absolute reference image paths for editing/composition",
+        description="Optional list of absolute reference image paths",
     )
     seed: int | None = Field(
         default=None, description="Seed; -1 or null = random"
     )
     upscale: bool = Field(
         default=False, description="Optional post-generation upscale flag"
+    )
+    upscale_width: int | None = Field(
+        default=None, description="Target width after upscale"
+    )
+    upscale_height: int | None = Field(
+        default=None, description="Target height after upscale"
     )
 
     @field_validator("output_file_path")
@@ -352,6 +358,8 @@ def render_image(request: RenderImageRequest):
             seed=request.seed,
             negative_prompt=request.negative_prompt,
             upscale=request.upscale,
+            upscale_width=request.upscale_width,
+            upscale_height=request.upscale_height,
         )
         return RenderResponse(status="success", file_path=saved_path)
     except (ValueError, TypeError) as exc:

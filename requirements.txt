@@ -49,6 +49,9 @@ omnivoice
 
 # --- Hugging Face Hub ---
 huggingface_hub
+
+# ---Others ---
 tangoflux
 pillow
 safetensors
+spandrel
