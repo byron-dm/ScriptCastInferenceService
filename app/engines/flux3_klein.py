@@ -328,6 +328,8 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
         cfg_scale: float = 1.0,
         reference_image_paths: list[str] | None = None,
         seed: int | None = None,
+        negative_prompt: str | None = None,
+        upscale: bool = False,
     ) -> str:
         if not prompt or not prompt.strip():
             raise ValueError("prompt cannot be empty")
@@ -377,6 +379,9 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                     seed=resolved_seed,
                     device=self._device,
                 )
+
+            if upscale:
+                pass  # empty for now
 
             write_image_atomically(dest_path, image)
 

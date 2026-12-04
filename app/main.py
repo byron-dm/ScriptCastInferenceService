@@ -144,6 +144,9 @@ class RenderImageRequest(BaseModel):
     prompt: str = Field(
         ..., min_length=1, description="Detailed scene caption or edit instruction"
     )
+    negative_prompt: str | None = Field(
+        default=None, description="Optional negative prompt (ignored by engines without CFG negative conditioning)"
+    )
     output_file_path: str = Field(
         ..., description="Target image file path (.png, .jpg, .jpeg, or .webp)"
     )
@@ -171,6 +174,9 @@ class RenderImageRequest(BaseModel):
     )
     seed: int | None = Field(
         default=None, description="Seed; -1 or null = random"
+    )
+    upscale: bool = Field(
+        default=False, description="Optional post-generation upscale flag"
     )
 
     @field_validator("output_file_path")
@@ -344,6 +350,8 @@ def render_image(request: RenderImageRequest):
             cfg_scale=request.cfg_scale,
             reference_image_paths=request.reference_image_paths,
             seed=request.seed,
+            negative_prompt=request.negative_prompt,
+            upscale=request.upscale,
         )
         return RenderResponse(status="success", file_path=saved_path)
     except (ValueError, TypeError) as exc:

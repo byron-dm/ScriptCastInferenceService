@@ -76,15 +76,18 @@ class ImageProducer(ABC):
     """Contract for text-to-image and image-editing synthesis engines."""
 
     @abstractmethod
+    @abstractmethod
     def generate_image(
-        self,
-        prompt: str,
-        output_file_path: str,
-        width: int = 1344,
-        height: int = 768,
-        steps: int = 8,
-        cfg_scale: float = 1.0,
-        reference_image_paths: list[str] | None = None,
-        seed: int | None = None,
+            self,
+            prompt: str,
+            output_file_path: str,
+            width: int = 1344,
+            height: int = 768,
+            steps: int = 8,
+            cfg_scale: float = 1.0,
+            reference_image_paths: list[str] | None = None,
+            seed: int | None = None,
+            negative_prompt: str | None = None,
+            upscale: bool = False,
     ) -> str:
         pass
