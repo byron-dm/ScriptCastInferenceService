@@ -55,3 +55,4 @@ tangoflux
 pillow
 safetensors
 spandrel
+gguf

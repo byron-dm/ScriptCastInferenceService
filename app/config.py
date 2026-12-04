@@ -109,10 +109,25 @@ class Settings:
         self.FLUX3_TEXT_ENCODER_FILENAME: str = "qwen3vl_4b_int8_convrot.safetensors"
         self.FLUX3_VAE_FILENAME: str = "flux2-vae.safetensors"
 
+        # --- Qwen Image 2.1 Turbo ---
+        self.QWEN_IMAGE_MODEL_DIR: Path = self.MODELS_DIR / "qwen-image-2.1-turbo"
+        self.QWEN_IMAGE_UNET_REPO_ID: str = "unsloth/Qwen-Image-2.1-Turbo-GGUF"
+        self.QWEN_IMAGE_UNET_QUANT_PATTERN: str = "Q4_K_M"
+        self.QWEN_IMAGE_UNET_FILENAME: str = "qwen-image-2.1-turbo-Q4_K_M.gguf"
+
+        self.QWEN_IMAGE_TE_REPO_ID: str = "unsloth/Qwen3-VL-8B-Instruct-GGUF"
+        self.QWEN_IMAGE_TE_QUANT_PATTERN: str = "UD-Q4_K_XL"
+        self.QWEN_IMAGE_TE_FILENAME: str = "Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf"
+        self.QWEN_IMAGE_MMPROJ_PATTERN: str = "mmproj-F16"
+        self.QWEN_IMAGE_MMPROJ_FILENAME: str = "Qwen3-VL-8B-Instruct-mmproj-F16.gguf"
+
+        self.QWEN_IMAGE_VAE_REPO_ID: str = "unsloth/Qwen-Image-2.1-FP8"
+        self.QWEN_IMAGE_VAE_PATTERN: str = "vae_bf16.safetensors"
+        self.QWEN_IMAGE_VAE_FILENAME: str = "qwen_image_2.1_vae_bf16.safetensors"
+
         os.environ["HF_HOME"] = str(self.MODELS_DIR)
         os.environ["HUGGINGFACE_HUB_CACHE"] = str(self.MODELS_DIR)
         if self.HF_TOKEN:
             os.environ["HF_TOKEN"] = self.HF_TOKEN
-
 
 settings = Settings()
