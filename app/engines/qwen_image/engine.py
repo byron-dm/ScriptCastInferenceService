@@ -82,11 +82,12 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
         self._model_dir.mkdir(parents=True, exist_ok=True)
         unet_path = self._model_dir / settings.QWEN_IMAGE_UNET_FILENAME
         te_path = self._model_dir / settings.QWEN_IMAGE_TE_FILENAME
-        mmproj_path = self._model_dir / settings.QWEN_IMAGE_MMPROJ_FILENAME
+        vision_proj_path = self._model_dir / settings.QWEN_IMAGE_MMPROJ_FILENAME
         vae_path = self._model_dir / settings.QWEN_IMAGE_VAE_FILENAME
 
-        if all(p.is_file() and p.stat().st_size > 0 for p in (unet_path, te_path, mmproj_path, vae_path)):
-            return unet_path, te_path, mmproj_path, vae_path
+        required_paths = (unet_path, te_path, vision_proj_path, vae_path)
+        if all(p.is_file() and p.stat().st_size > 0 for p in required_paths):
+            return unet_path, te_path, vision_proj_path, vae_path
 
         hf_hub = importlib.import_module("huggingface_hub")
         api = hf_hub.HfApi(token=settings.HF_TOKEN)
@@ -114,7 +115,7 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
                 api,
                 settings.QWEN_IMAGE_TE_REPO_ID,
                 settings.QWEN_IMAGE_MMPROJ_PATTERN,
-                mmproj_path,
+                vision_proj_path,
                 staging_dir,
             )
             self._download_matching_artifact(
@@ -129,7 +130,7 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
-        return unet_path, te_path, mmproj_path, vae_path
+        return unet_path, te_path, vision_proj_path, vae_path
 
     def load_model(self) -> None:
         if self.is_loaded:
@@ -139,14 +140,14 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             if self.is_loaded:
                 return
 
-            unet_path, te_path, mmproj_path, vae_path = self._ensure_artifacts()
+            unet_path, te_path, vision_proj_path, vae_path = self._ensure_artifacts()
             dtype = torch.bfloat16 if self._device == "cuda" else torch.float32
 
             logger.info("Loading Qwen3-VL-8B GGUF text encoder...")
             text_encoder = Qwen3VLTextEncoder.from_gguf(te_path, dtype=dtype)
 
-            logger.info("Loading Qwen3-VL-8B mmproj vision encoder...")
-            vision_encoder = Qwen3VLVisionEncoder.from_mmproj_gguf(mmproj_path, dtype=dtype)
+            logger.info("Loading Qwen3-VL-8B multimodal projector vision encoder...")
+            vision_encoder = Qwen3VLVisionEncoder.from_vision_proj_gguf(vision_proj_path, dtype=dtype)
 
             logger.info("Loading Qwen Image 2.1 Turbo GGUF DiT...")
             transformer = QwenImage21Transformer.from_gguf(unet_path, dtype=dtype)
@@ -169,47 +170,44 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
                 torch.cuda.empty_cache()
 
     @classmethod
-    def _validate_dimensions(cls, width: int, height: int) -> None:
+    def _validate_image_inputs(
+        cls,
+        width: int,
+        height: int,
+        reference_image_paths: list[str] | None,
+    ) -> list[Image.Image]:
         if width < cls.DIMENSION_MINIMUM or height < cls.DIMENSION_MINIMUM:
             raise ValueError(
-                f"width and height must be at least {cls.DIMENSION_MINIMUM}. "
-                f"Received {width}x{height}."
+                f"Qwen Image 2.1 requires dimensions >= {cls.DIMENSION_MINIMUM}px (got {width}x{height})."
             )
         if width % cls.DIMENSION_MULTIPLE != 0 or height % cls.DIMENSION_MULTIPLE != 0:
             raise ValueError(
-                f"width and height must be multiples of {cls.DIMENSION_MULTIPLE}. "
-                f"Received {width}x{height}."
+                f"Qwen Image 2.1 requires dimensions divisible by {cls.DIMENSION_MULTIPLE} (got {width}x{height})."
             )
 
-    @classmethod
-    def _load_reference_images(
-        cls, reference_image_paths: list[str] | None
-    ) -> list[Image.Image]:
         if not reference_image_paths:
             return []
 
         if len(reference_image_paths) > cls.MAX_REFERENCE_IMAGES:
             raise ValueError(
-                f"Qwen Image 2.1 supports at most {cls.MAX_REFERENCE_IMAGES} "
-                f"reference images. Received {len(reference_image_paths)}."
+                f"Qwen Image 2.1 accepts at most {cls.MAX_REFERENCE_IMAGES} reference images "
+                f"(got {len(reference_image_paths)})."
             )
 
-        images: list[Image.Image] = []
+        loaded_refs: list[Image.Image] = []
         for raw_path in reference_image_paths:
-            img_path = Path(raw_path)
-            if not img_path.is_absolute():
+            ref_path = Path(raw_path)
+            if not ref_path.is_absolute():
                 raise ValueError(f"Reference image path must be absolute: {raw_path}")
-            if not img_path.is_file():
-                raise ValueError(f"Reference image not found: {raw_path}")
-            with Image.open(img_path) as opened:
-                images.append(opened.convert("RGB"))
-        return images
+            if not ref_path.is_file():
+                raise ValueError(f"Reference image file does not exist: {raw_path}")
+            with Image.open(ref_path) as img:
+                loaded_refs.append(img.convert("RGB"))
+        return loaded_refs
 
     @staticmethod
     def _resolve_seed(seed: int | None) -> int:
-        if seed is None or seed == -1:
-            return random.randint(0, 2**32 - 1)
-        return seed
+        return random.randint(0, 2**32 - 1) if (seed is None or seed == -1) else seed
 
     def generate_image(
         self,
@@ -229,12 +227,11 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
         if not prompt or not prompt.strip():
             raise ValueError("prompt cannot be empty")
 
-        self._validate_dimensions(width, height)
+        ref_images = self._validate_image_inputs(width, height, reference_image_paths)
         dest_path = prepare_output_path(
             output_file_path,
             allowed_extensions=SUPPORTED_IMAGE_EXTENSIONS,
         )
-        ref_images = self._load_reference_images(reference_image_paths)
 
         with self._infer_lock:
             if not self.is_loaded:

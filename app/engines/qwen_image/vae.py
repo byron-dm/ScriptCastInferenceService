@@ -1,17 +1,18 @@
 ﻿"""Qwen-Image 2.1 VAE (Wan 2.2 layout, 64 latent channels, 16x spatial).
 
-Port autocontenido (solo PyTorch) del WanVAE usado por ComfyUI
-(comfy/ldm/wan/vae2_2.py + configuracion en comfy/sd.py, rama
+Self-contained PyTorch port of WanVAE used by ComfyUI
+(comfy/ldm/wan/vae2_2.py + comfy/sd.py configuration branch
 "Qwen Image 2.1 VAE: Wan 2.2 layout, temporal kernel 1, no patchify, RGBA").
 
-Cubre unicamente el camino de IMAGEN UNICA (T=1, sin cache temporal), que es el
-que ComfyUI ejecuta cuando recibe un tensor 4D. En ese camino los `time_conv`
-no se ejecutan, pero se conservan como parametros para poder cargar el
-checkpoint con strict=True.
+Covers only the single-image path (T=1, without temporal caching), which is
+what ComfyUI runs when given a 4D tensor. Along this path `time_conv` layers
+are not executed, but are retained as parameters so checkpoints load with
+strict=True.
 
-Los nombres de los modulos coinciden con las claves del .safetensors.
+Module names match the `.safetensors` state_dict keys.
 """
 
+from collections.abc import Iterable
 import logging
 from pathlib import Path
 import re
@@ -21,7 +22,7 @@ from PIL import Image
 from safetensors.torch import load_file
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from torch.nn import functional
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +49,8 @@ LATENTS_STD = (
 
 
 _ANCHORS = (
-    "decoder.conv_in.weight",  # formato diffusers
-    "decoder.head.2.weight",   # formato nativo Wan
+    "decoder.conv_in.weight",  # diffusers layout
+    "decoder.head.2.weight",   # native Wan layout
     "decoder.conv1.weight",
     "encoder.conv1.weight",
 )
@@ -57,23 +58,26 @@ _ANCHORS = (
 NUM_RES_BLOCKS = 2
 
 
-def detect_key_prefix(keys) -> str | None:
-    """Devuelve el prefijo comun de las claves del VAE ('' si no hay), o None si no reconoce el formato."""
-    keys = list(keys)
+def detect_key_prefix(keys: Iterable[str]) -> str | None:
+    """Return common VAE key prefix ('' if none), or None if format is unrecognized."""
+    key_list = list(keys)
     for anchor in _ANCHORS:
-        for k in keys:
+        for k in key_list:
             if k.endswith(anchor):
                 return k[: -len(anchor)]
     return None
 
 
-def strip_key_prefix(sd: dict, prefix: str) -> dict:
+def strip_key_prefix(sd: dict[str, torch.Tensor], prefix: str) -> dict[str, torch.Tensor]:
     return {k[len(prefix):]: v for k, v in sd.items() if k.startswith(prefix)}
 
 
-def describe_keys(keys, limit: int = 40) -> str:
-    keys = sorted(keys)
-    return f"{len(keys)} claves. Primeras {min(limit, len(keys))}:\n  " + "\n  ".join(keys[:limit])
+def describe_keys(keys: Iterable[str], limit: int = 40) -> str:
+    sorted_keys = sorted(keys)
+    return (
+        f"{len(sorted_keys)} keys. First {min(limit, len(sorted_keys))}:\n  "
+        + "\n  ".join(sorted_keys[:limit])
+    )
 
 
 _RES_PART = (
@@ -93,10 +97,7 @@ def _res_part(rest: str) -> str | None:
 
 
 def convert_diffusers_key(key: str) -> str | None:
-    """Nombre de clave formato diffusers (AutoencoderKLWan, is_residual) -> nombre de este modulo.
-
-    Devuelve None si la clave no se reconoce.
-    """
+    """Map a diffusers key name (AutoencoderKLWan, is_residual) to this module's key name."""
     for old, new in (("quant_conv.", "conv1."), ("post_quant_conv.", "conv2.")):
         if key.startswith(old):
             return new + key[len(old):]
@@ -141,12 +142,13 @@ def convert_diffusers_key(key: str) -> str | None:
     return None
 
 
-def is_diffusers_layout(keys) -> bool:
+def is_diffusers_layout(keys: Iterable[str]) -> bool:
     return "decoder.conv_in.weight" in keys
 
 
-def convert_diffusers_keys(sd: dict) -> dict:
-    out, unmapped = {}, []
+def convert_diffusers_keys(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
+    unmapped: list[str] = []
     for k, v in sd.items():
         nk = convert_diffusers_key(k)
         if nk is None:
@@ -155,20 +157,20 @@ def convert_diffusers_keys(sd: dict) -> dict:
             out[nk] = v
     if unmapped:
         raise RuntimeError(
-            f"{len(unmapped)} claves del checkpoint no se pudieron mapear. Primeras: {unmapped[:15]}"
+            f"{len(unmapped)} checkpoint keys could not be mapped. First keys: {unmapped[:15]}"
         )
     return out
 
 
-def fix_conv_shape(shape: tuple, target: tuple) -> tuple:
-    """Un conv2d 4D [o,i,k,k] equivale a un conv3d [o,i,1,k,k] con kernel temporal 1."""
+def fix_conv_shape(shape: tuple[int, ...], target: tuple[int, ...]) -> tuple[int, ...]:
+    """Expand a 4D conv2d shape [o, i, k, k] to 5D conv3d [o, i, 1, k, k] with temporal kernel 1."""
     if len(shape) == len(target) - 1 and len(shape) >= 2:
         return shape[:2] + (1,) + shape[2:]
     return shape
 
 
 class RMSNorm(nn.Module):
-    """RMS_norm de Wan: normaliza sobre el eje de canales."""
+    """Wan channel-wise RMSNorm."""
 
     def __init__(self, dim: int, images: bool = True) -> None:
         super().__init__()
@@ -177,11 +179,11 @@ class RMSNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(shape))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.normalize(x, dim=1) * self.scale * self.gamma.to(x)
+        return functional.normalize(x, dim=1) * self.scale * self.gamma.to(x)
 
 
 def _conv3x3(in_dim: int, out_dim: int) -> nn.Conv3d:
-    # temporal_kernel=1: kernel (1, 3, 3), sin padding temporal.
+    # temporal_kernel=1: (1, 3, 3) kernel without temporal padding.
     return nn.Conv3d(in_dim, out_dim, (1, 3, 3), padding=(0, 1, 1))
 
 
@@ -204,7 +206,7 @@ class ResidualBlock(nn.Module):
 
 
 class AttentionBlock(nn.Module):
-    """Auto-atencion de una sola cabeza, aplicada por frame."""
+    """Single-head spatial self-attention applied per frame."""
 
     def __init__(self, dim: int) -> None:
         super().__init__()
@@ -219,7 +221,7 @@ class AttentionBlock(nn.Module):
         x = self.norm(x)
         q, k, v = self.to_qkv(x).chunk(3, dim=1)
         q, k, v = (a.reshape(b * t, 1, c, h * w).transpose(2, 3) for a in (q, k, v))
-        out = F.scaled_dot_product_attention(q, k, v)
+        out = functional.scaled_dot_product_attention(q, k, v)
         out = out.transpose(2, 3).reshape(b * t, c, h, w)
         out = self.proj(out)
         out = out.reshape(b, t, c, h, w).permute(0, 2, 1, 3, 4)
@@ -237,7 +239,7 @@ class Resample(nn.Module):
                 nn.Conv2d(dim, dim, 3, padding=1),
             )
             if mode == "upsample3d":
-                # No se usa con imagen unica, pero existe en el checkpoint.
+                # Unused for single images, but retained to match checkpoint weights.
                 self.time_conv = nn.Conv3d(dim, dim * 2, (1, 1, 1))
         else:
             self.resample = nn.Sequential(
@@ -245,7 +247,7 @@ class Resample(nn.Module):
                 nn.Conv2d(dim, dim, 3, stride=(2, 2)),
             )
             if mode == "downsample3d":
-                # No se usa con imagen unica, pero existe en el checkpoint.
+                # Unused for single images, but retained to match checkpoint weights.
                 self.time_conv = nn.Conv3d(dim, dim, (1, 1, 1), stride=(2, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -268,14 +270,20 @@ class AvgDown3D(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         pad_t = (self.factor_t - x.shape[2] % self.factor_t) % self.factor_t
-        x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
-        B, C, T, H, W = x.shape
-        x = x.view(B, C, T // self.factor_t, self.factor_t,
-                   H // self.factor_s, self.factor_s, W // self.factor_s, self.factor_s)
+        x = functional.pad(x, (0, 0, 0, 0, pad_t, 0))
+        b, c, t, h, w = x.shape
+        x = x.view(
+            b, c,
+            t // self.factor_t, self.factor_t,
+            h // self.factor_s, self.factor_s,
+            w // self.factor_s, self.factor_s,
+        )
         x = x.permute(0, 1, 3, 5, 7, 2, 4, 6).contiguous()
-        x = x.view(B, C * self.factor, T // self.factor_t, H // self.factor_s, W // self.factor_s)
-        x = x.view(B, self.out_channels, self.group_size,
-                   T // self.factor_t, H // self.factor_s, W // self.factor_s)
+        x = x.view(b, c * self.factor, t // self.factor_t, h // self.factor_s, w // self.factor_s)
+        x = x.view(
+            b, self.out_channels, self.group_size,
+            t // self.factor_t, h // self.factor_s, w // self.factor_s,
+        )
         return x.mean(dim=2)
 
 
@@ -291,11 +299,15 @@ class DupUp3D(nn.Module):
 
     def forward(self, x: torch.Tensor, first_chunk: bool = False) -> torch.Tensor:
         x = x.repeat_interleave(self.repeats, dim=1)
-        x = x.view(x.size(0), self.out_channels, self.factor_t, self.factor_s, self.factor_s,
-                   x.size(2), x.size(3), x.size(4))
+        x = x.view(
+            x.size(0), self.out_channels, self.factor_t, self.factor_s, self.factor_s,
+            x.size(2), x.size(3), x.size(4),
+        )
         x = x.permute(0, 1, 5, 2, 6, 3, 7, 4).contiguous()
-        x = x.view(x.size(0), self.out_channels, x.size(2) * self.factor_t,
-                   x.size(4) * self.factor_s, x.size(6) * self.factor_s)
+        x = x.view(
+            x.size(0), self.out_channels,
+            x.size(2) * self.factor_t, x.size(4) * self.factor_s, x.size(6) * self.factor_s,
+        )
         if first_chunk:
             x = x[:, :, self.factor_t - 1:, :, :]
         return x
@@ -309,7 +321,7 @@ class DownResidualBlock(nn.Module):
             factor_t=2 if temporal_down else 1,
             factor_s=2 if down_flag else 1,
         )
-        layers = []
+        layers: list[nn.Module] = []
         for _ in range(mult):
             layers.append(ResidualBlock(in_dim, out_dim))
             in_dim = out_dim
@@ -331,7 +343,7 @@ class UpResidualBlock(nn.Module):
             DupUp3D(in_dim, out_dim, factor_t=2 if temporal_up else 1, factor_s=2)
             if up_flag else None
         )
-        layers = []
+        layers: list[nn.Module] = []
         for _ in range(mult):
             layers.append(ResidualBlock(in_dim, out_dim))
             in_dim = out_dim
@@ -349,23 +361,37 @@ class UpResidualBlock(nn.Module):
 
 
 class Encoder3d(nn.Module):
-    def __init__(self, dim: int, z_dim: int, dim_mult: list[int], num_res_blocks: int,
-                 temporal_down: list[bool], in_channels: int) -> None:
+    def __init__(
+        self,
+        dim: int,
+        z_dim: int,
+        dim_mult: list[int],
+        num_res_blocks: int,
+        temporal_down: list[bool],
+        in_channels: int,
+    ) -> None:
         super().__init__()
         dims = [dim * u for u in [1] + dim_mult]
         self.conv1 = _conv3x3(in_channels, dims[0])
-        blocks = []
+        blocks: list[nn.Module] = []
         for i, (i_dim, o_dim) in enumerate(zip(dims[:-1], dims[1:])):
-            blocks.append(DownResidualBlock(
-                i_dim, o_dim, num_res_blocks,
-                temporal_down=temporal_down[i] if i < len(temporal_down) else False,
-                down_flag=i != len(dim_mult) - 1,
-            ))
+            blocks.append(
+                DownResidualBlock(
+                    i_dim,
+                    o_dim,
+                    num_res_blocks,
+                    temporal_down=temporal_down[i] if i < len(temporal_down) else False,
+                    down_flag=i != len(dim_mult) - 1,
+                )
+            )
+        final_dim = dims[-1]
         self.downsamples = nn.Sequential(*blocks)
         self.middle = nn.Sequential(
-            ResidualBlock(o_dim, o_dim), AttentionBlock(o_dim), ResidualBlock(o_dim, o_dim),
+            ResidualBlock(final_dim, final_dim),
+            AttentionBlock(final_dim),
+            ResidualBlock(final_dim, final_dim),
         )
-        self.head = nn.Sequential(RMSNorm(o_dim, images=False), nn.SiLU(), _conv3x3(o_dim, z_dim))
+        self.head = nn.Sequential(RMSNorm(final_dim, images=False), nn.SiLU(), _conv3x3(final_dim, z_dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.conv1(x)
@@ -379,23 +405,37 @@ class Encoder3d(nn.Module):
 
 
 class Decoder3d(nn.Module):
-    def __init__(self, dim: int, z_dim: int, dim_mult: list[int], num_res_blocks: int,
-                 temporal_up: list[bool], out_channels: int) -> None:
+    def __init__(
+        self,
+        dim: int,
+        z_dim: int,
+        dim_mult: list[int],
+        num_res_blocks: int,
+        temporal_up: list[bool],
+        out_channels: int,
+    ) -> None:
         super().__init__()
         dims = [dim * u for u in [dim_mult[-1]] + dim_mult[::-1]]
         self.conv1 = _conv3x3(z_dim, dims[0])
         self.middle = nn.Sequential(
             ResidualBlock(dims[0], dims[0]), AttentionBlock(dims[0]), ResidualBlock(dims[0], dims[0]),
         )
-        blocks = []
+        blocks: list[nn.Module] = []
         for i, (i_dim, o_dim) in enumerate(zip(dims[:-1], dims[1:])):
-            blocks.append(UpResidualBlock(
-                i_dim, o_dim, num_res_blocks + 1,
-                temporal_up=temporal_up[i] if i < len(temporal_up) else False,
-                up_flag=i != len(dim_mult) - 1,
-            ))
+            blocks.append(
+                UpResidualBlock(
+                    i_dim,
+                    o_dim,
+                    num_res_blocks + 1,
+                    temporal_up=temporal_up[i] if i < len(temporal_up) else False,
+                    up_flag=i != len(dim_mult) - 1,
+                )
+            )
+        final_dim = dims[-1]
         self.upsamples = nn.Sequential(*blocks)
-        self.head = nn.Sequential(RMSNorm(o_dim, images=False), nn.SiLU(), _conv3x3(o_dim, out_channels))
+        self.head = nn.Sequential(
+            RMSNorm(final_dim, images=False), nn.SiLU(), _conv3x3(final_dim, out_channels)
+        )
 
     def forward(self, x: torch.Tensor, first_chunk: bool = True) -> torch.Tensor:
         x = self.conv1(x)
@@ -409,7 +449,7 @@ class Decoder3d(nn.Module):
 
 
 class WanVAE(nn.Module):
-    """Configuracion de Qwen-Image 2.1 segun ComfyUI (comfy/sd.py)."""
+    """Qwen-Image 2.1 VAE configuration matching ComfyUI (comfy/sd.py)."""
 
     def __init__(self, dim: int, dec_dim: int, z_dim: int = 64, image_channels: int = 4) -> None:
         super().__init__()
@@ -421,21 +461,24 @@ class WanVAE(nn.Module):
         self.decoder = Decoder3d(dec_dim, z_dim, dim_mult, 2, temporal_down[::-1], image_channels)
 
     def encode(self, x: torch.Tensor) -> torch.Tensor:
-        """x: [B, C(4), H, W] en [-1, 1] -> mu [B, 64, H/16, W/16] (sin normalizar)."""
+        """Encode [B, C(4), H, W] in [-1, 1] -> unnormalized mu [B, 64, H/16, W/16]."""
         x = self.encoder(x.unsqueeze(2))
         return self.conv1(x).chunk(2, dim=1)[0].squeeze(2)
 
     def decode(self, z: torch.Tensor) -> torch.Tensor:
-        """z: [B, 64, h, w] (sin normalizar) -> [B, C(4), 16h, 16w] en ~[-1, 1]."""
+        """Decode unnormalized z [B, 64, h, w] -> [B, C(4), 16h, 16w] in ~[-1, 1]."""
         out = self.decoder(self.conv2(z.unsqueeze(2)), first_chunk=True)
         return out.squeeze(2)
 
 
 class QwenImageVAE(nn.Module):
-    """Qwen-Image 2.1 VAE: 64 canales latentes, compresion espacial 16x."""
+    """Qwen-Image 2.1 VAE: 64 latent channels, 16x spatial compression."""
 
     LATENT_CHANNELS = 64
     SPATIAL_DOWNSAMPLE = 16
+
+    latents_mean: torch.Tensor
+    latents_std: torch.Tensor
 
     def __init__(self, wan_vae: WanVAE) -> None:
         super().__init__()
@@ -448,19 +491,19 @@ class QwenImageVAE(nn.Module):
         sd = load_file(str(vae_path), device="cpu")
         prefix = detect_key_prefix(sd.keys())
         if prefix is None:
-            raise RuntimeError("Formato de VAE no reconocido. " + describe_keys(sd.keys()))
+            raise RuntimeError("Unrecognized VAE checkpoint format. " + describe_keys(sd.keys()))
         if prefix:
-            logger.info("Quitando prefijo de claves del VAE: %r", prefix)
+            logger.info("Stripping VAE key prefix: %r", prefix)
             sd = strip_key_prefix(sd, prefix)
-        if is_diffusers_layout(sd):
-            logger.info("Checkpoint en formato diffusers: convirtiendo nombres de clave.")
+        if is_diffusers_layout(sd.keys()):
+            logger.info("Diffusers checkpoint layout detected: converting key names.")
             sd = convert_diffusers_keys(sd)
 
         head = sd["decoder.head.2.weight"]
         if head.ndim == 5 and head.shape[2] != 1:
             raise RuntimeError(
-                f"Checkpoint inesperado: decoder.head.2.weight con forma {tuple(head.shape)}; "
-                "se esperaba kernel temporal 1."
+                f"Unexpected checkpoint: decoder.head.2.weight has shape {tuple(head.shape)}; "
+                "expected temporal kernel size 1."
             )
         image_channels = int(head.shape[0])
         dim = int(sd["encoder.conv1.weight"].shape[0])
@@ -472,20 +515,21 @@ class QwenImageVAE(nn.Module):
         target = wan.state_dict()
         for k, v in list(sd.items()):
             if k in target and v.ndim == target[k].ndim - 1:
-                sd[k] = v.unsqueeze(2)  # 4D -> 5D (kernel temporal 1)
-        # strict=True: cualquier clave faltante o sobrante detiene la carga con un error claro.
+                sd[k] = v.unsqueeze(2)  # 4D -> 5D (temporal kernel 1)
+        # strict=True ensures any missing or unexpected key fails fast with a clear error.
         wan.load_state_dict(sd, strict=True)
         wan.to(device="cpu", dtype=dtype)
         wan.eval()
         return cls(wan)
 
-    # --- normalizacion de latentes (equivale a QwenImage21.process_in/process_out de ComfyUI) ---
+    # --- Latent normalization (matches ComfyUI QwenImage21.process_in / process_out) ---
+
     def normalize_latents(self, mu: torch.Tensor) -> torch.Tensor:
-        """Latente crudo del VAE -> latente normalizado que consume el DiT."""
+        """Convert raw VAE latent into normalized latent expected by the DiT."""
         return (mu - self.latents_mean.to(mu)) / self.latents_std.to(mu)
 
     def denormalize_latents(self, z: torch.Tensor) -> torch.Tensor:
-        """Latente normalizado del DiT -> latente crudo que espera el decoder del VAE."""
+        """Convert normalized DiT latent back into raw latent expected by the VAE decoder."""
         return z * self.latents_std.to(z) + self.latents_mean.to(z)
 
     @torch.inference_mode()
@@ -498,10 +542,10 @@ class QwenImageVAE(nn.Module):
         dtype: torch.dtype,
         normalize: bool = False,
     ) -> torch.Tensor:
-        """PIL RGB -> latente [1, 64, H/16, W/16].
+        """Encode PIL RGB image -> latent [1, 64, H/16, W/16].
 
-        normalize=False devuelve el latente crudo (para el roundtrip del VAE).
-        normalize=True devuelve el latente normalizado (para alimentar al DiT).
+        normalize=False returns raw latent (for VAE roundtrip checks).
+        normalize=True returns normalized latent (for DiT conditioning).
         """
         resized = image.convert("RGB").resize((target_width, target_height), Image.Resampling.LANCZOS)
         rgb = (
@@ -512,15 +556,15 @@ class QwenImageVAE(nn.Module):
             / 127.5
             - 1.0
         )
-        alpha = torch.ones_like(rgb[:, :1])  # alfa opaco (pad_channel_value=1.0 en ComfyUI)
+        alpha = torch.ones_like(rgb[:, :1])  # opaque alpha channel (pad_channel_value=1.0 in ComfyUI)
         mu = self.vae.encode(torch.cat([rgb, alpha], dim=1))
         return self.normalize_latents(mu) if normalize else mu
 
     @torch.inference_mode()
     def decode_latents(self, latents: torch.Tensor, normalized: bool = False) -> Image.Image:
-        """Latente [1, 64, h, w] -> PIL RGB.
+        """Decode latent [1, 64, h, w] -> PIL RGB image.
 
-        normalized=True si el latente viene del DiT (hay que des-normalizarlo antes).
+        Pass normalized=True when decoding DiT outputs so latents are denormalized first.
         """
         z = latents.to(dtype=next(self.vae.parameters()).dtype)
         if normalized:

@@ -6,7 +6,7 @@ import time
 from PIL import Image
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from torch.nn import functional
 
 from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder, Qwen3VLVisionEncoder
 from app.engines.qwen_image.vae import QwenImageVAE
@@ -29,8 +29,9 @@ class _RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_fp32 = x.float()
-        norm = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_fp32 * norm).to(dtype=x.dtype) * self.weight
+        return (x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(
+            dtype=x.dtype
+        ) * self.weight
 
 
 class _ZeroCenteredRMSNorm(nn.Module):
@@ -51,12 +52,12 @@ class _ZeroCenteredRMSNorm(nn.Module):
 def _timestep_embedding(t: torch.Tensor, dim: int = 256, max_period: float = 10000.0) -> torch.Tensor:
     t_scaled = t * 1000.0
     half = dim // 2
-    freqs = torch.exp(
+    frequencies = torch.exp(
         -math.log(max_period)
         * torch.arange(0, half, dtype=torch.float32, device=t.device)
         / half
     )
-    args = t_scaled[:, None].float() * freqs[None]
+    args = t_scaled[:, None].float() * frequencies[None]
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
 
@@ -90,7 +91,7 @@ class _TextProjection(nn.Module):
         self.out_layer = nn.Linear(hidden_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.out_layer(F.gelu(self.in_layer(self.text_norm(x)), approximate="tanh"))
+        return self.out_layer(functional.gelu(self.in_layer(self.text_norm(x)), approximate="tanh"))
 
 
 class _TimestepProjEmbeddings(nn.Module):
@@ -101,11 +102,11 @@ class _TimestepProjEmbeddings(nn.Module):
 
     def forward(self, timestep: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         emb = _timestep_embedding(timestep.float(), 256).to(dtype=dtype)
-        return self.linear_2(F.silu(self.linear_1(emb)))
+        return self.linear_2(functional.silu(self.linear_1(emb)))
 
 
 class _QwenImage21TransformerBlock(nn.Module):
-    """Sequential MMDiT block matching QwenImage21TransformerBlock in ComfyUI."""
+    """Sequential multimodal DiT block matching QwenImage21TransformerBlock in ComfyUI."""
 
     def __init__(self, dim: int = 4096, num_heads: int = 32, head_dim: int = 128) -> None:
         super().__init__()
@@ -124,8 +125,8 @@ class _QwenImage21TransformerBlock(nn.Module):
         self.img_mlp_gate_up = GGUFLinear(dim, dim * 6, has_bias=False)
         self.img_mlp_out = GGUFLinear(dim * 3, dim, has_bias=False)
 
+    @staticmethod
     def _modulated_norm(
-        self,
         norm: nn.LayerNorm,
         x: torch.Tensor,
         scale_pair: tuple[torch.Tensor, torch.Tensor],
@@ -153,8 +154,8 @@ class _QwenImage21TransformerBlock(nn.Module):
             x[:, :prefix_len].addcmul_(y[:, :prefix_len], g_prefix)
         return x
 
+    @staticmethod
     def _block_causal_attention(
-        self,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -165,7 +166,7 @@ class _QwenImage21TransformerBlock(nn.Module):
             q_seg = q[:, :, start:end, :]
             k_seg = k[:, :, :end, :]
             v_seg = v[:, :, :end, :]
-            attn_seg = F.scaled_dot_product_attention(q_seg, k_seg, v_seg, attn_mask=mask)
+            attn_seg = functional.scaled_dot_product_attention(q_seg, k_seg, v_seg, attn_mask=mask)
             outs.append(attn_seg)
         return torch.cat(outs, dim=2) if len(outs) > 1 else outs[0]
 
@@ -200,7 +201,7 @@ class _QwenImage21TransformerBlock(nn.Module):
 
         h2 = self._modulated_norm(self.img_norm2, x, scale2, prefix_len)
         gate_part, up_part = self.img_mlp_gate_up(h2).chunk(2, dim=-1)
-        mlp_out = self.img_mlp_out(F.silu(gate_part) * up_part)
+        mlp_out = self.img_mlp_out(functional.silu(gate_part) * up_part)
         x = self._gated_residual(x, mlp_out, gate2, prefix_len)
 
         return x
@@ -389,8 +390,8 @@ class QwenImage21Transformer(nn.Module):
         prefix_len = hidden_states.shape[1] - h * w
 
         t = ((timestep * 1000.0).to(dtype=dtype) / 1000.0).to(dtype=dtype)
-        temb = self.time_text_embed(torch.cat([t, t.new_zeros(1)]), dtype=dtype)
-        scale1, gate1, scale2, gate2 = self.modulation(F.silu(temb)).chunk(4, dim=-1)
+        time_emb = self.time_text_embed(torch.cat([t, t.new_zeros(1)]), dtype=dtype)
+        scale1, gate1, scale2, gate2 = self.modulation(functional.silu(time_emb)).chunk(4, dim=-1)
         mod = (
             self._split_rows(scale1),
             self._split_rows(gate1.tanh()),
@@ -409,7 +410,7 @@ class QwenImage21Transformer(nn.Module):
                     blk.to("cpu")
 
         img_out = hidden_states[:, prefix_len:, :]
-        final_scale = self.norm_out_linear(F.silu(temb[:-1])).unsqueeze(1)
+        final_scale = self.norm_out_linear(functional.silu(time_emb[:-1])).unsqueeze(1)
         img_out = self.norm_out(img_out) * (1.0 + final_scale)
         return self.proj_out(img_out).transpose(1, 2).reshape(b, c, h, w)
 
@@ -512,14 +513,14 @@ def sample_qwen_image_21(
             ).float()
 
             if neg_embeds is not None:
-                uncond = transformer(
+                unconditional = transformer(
                     x=latents.to(dtype=dtype),
                     timestep=t_tensor,
                     txt_embeds=neg_embeds,
                     ref_latents=ref_latents,
                     image_slots=neg_slots,
                 ).float()
-                pred = uncond + cfg_scale * (pred - uncond)
+                pred = unconditional + cfg_scale * (pred - unconditional)
 
             latents = latents + (t_next - t_curr) * pred
             logger.info("Qwen Image 2.1 step %d/%d", i + 1, steps)

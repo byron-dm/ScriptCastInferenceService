@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from torch.nn import functional
 from transformers import AutoTokenizer
 
 from app.utils.gguf_quant import (
@@ -94,10 +94,10 @@ class _VisionBlock(nn.Module):
         q = _apply_rotary_split_half(q, cos, sin)
         k = _apply_rotary_split_half(k, cos, sin)
 
-        attn = F.scaled_dot_product_attention(q, k, v)
+        attn = functional.scaled_dot_product_attention(q, k, v)
         attn = attn.transpose(1, 2).reshape(b, n, c)
         x = x + self.attn_out(attn)
-        x = x + self.ffn_down(F.gelu(self.ffn_up(self.ln2(x))))
+        x = x + self.ffn_down(functional.gelu(self.ffn_up(self.ln2(x))))
         return x
 
 
@@ -109,11 +109,11 @@ class _DeepStackBranch(nn.Module):
         self.fc2 = nn.Linear(in_dim, out_dim, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(F.gelu(self.fc1(self.norm(x))))
+        return self.fc2(functional.gelu(self.fc1(self.norm(x))))
 
 
 class Qwen3VLVisionEncoder(nn.Module):
-    """Qwen3-VL ViT + 2x2 spatial merger + DeepStack (layers 8, 16, 24) loaded from mmproj GGUF."""
+    """Qwen3-VL ViT + 2x2 spatial merger + DeepStack (layers 8, 16, 24) loaded from multimodal projector GGUF."""
 
     DEEPSTACK_LAYERS = (8, 16, 24)
 
@@ -131,62 +131,55 @@ class Qwen3VLVisionEncoder(nn.Module):
         )
 
     @classmethod
-    def from_mmproj_gguf(
-        cls, mmproj_path: Path, dtype: torch.dtype = torch.bfloat16
+    def from_vision_proj_gguf(
+        cls, vision_proj_path: Path, dtype: torch.dtype = torch.bfloat16
     ) -> "Qwen3VLVisionEncoder":
         model = cls()
-        raw = read_gguf_tensors(mmproj_path)
+        raw = read_gguf_tensors(vision_proj_path)
 
         def _get(name: str) -> torch.Tensor:
             buf, shape, qtype = raw[name]
             return dequantize_gguf_tensor(buf, shape, qtype, dtype=dtype)
 
+        def _load_affine(mod: nn.Linear | nn.LayerNorm | nn.Conv2d, prefix: str) -> None:
+            mod.weight.copy_(_get(f"{prefix}.weight"))
+            if mod.bias is not None:
+                mod.bias.copy_(_get(f"{prefix}.bias"))
+
         with torch.no_grad():
-            model.patch_embd_0.weight.copy_(_get("v.patch_embd.weight"))
-            model.patch_embd_0.bias.copy_(_get("v.patch_embd.bias"))
+            _load_affine(model.patch_embd_0, "v.patch_embd")
             model.patch_embd_1.weight.copy_(_get("v.patch_embd.weight.1"))
             model.position_embd.copy_(_get("v.position_embd.weight"))
 
             for i, blk in enumerate(model.blocks):
                 assert isinstance(blk, _VisionBlock)
                 p = f"v.blk.{i}"
-                blk.ln1.weight.copy_(_get(f"{p}.ln1.weight"))
-                blk.ln1.bias.copy_(_get(f"{p}.ln1.bias"))
-                blk.attn_qkv.weight.copy_(_get(f"{p}.attn_qkv.weight"))
-                blk.attn_qkv.bias.copy_(_get(f"{p}.attn_qkv.bias"))
-                blk.attn_out.weight.copy_(_get(f"{p}.attn_out.weight"))
-                blk.attn_out.bias.copy_(_get(f"{p}.attn_out.bias"))
-                blk.ln2.weight.copy_(_get(f"{p}.ln2.weight"))
-                blk.ln2.bias.copy_(_get(f"{p}.ln2.bias"))
-                blk.ffn_up.weight.copy_(_get(f"{p}.ffn_up.weight"))
-                blk.ffn_up.bias.copy_(_get(f"{p}.ffn_up.bias"))
-                blk.ffn_down.weight.copy_(_get(f"{p}.ffn_down.weight"))
-                blk.ffn_down.bias.copy_(_get(f"{p}.ffn_down.bias"))
+                _load_affine(blk.ln1, f"{p}.ln1")
+                _load_affine(blk.attn_qkv, f"{p}.attn_qkv")
+                _load_affine(blk.attn_out, f"{p}.attn_out")
+                _load_affine(blk.ln2, f"{p}.ln2")
+                _load_affine(blk.ffn_up, f"{p}.ffn_up")
+                _load_affine(blk.ffn_down, f"{p}.ffn_down")
 
-            model.post_ln.weight.copy_(_get("v.post_ln.weight"))
-            model.post_ln.bias.copy_(_get("v.post_ln.bias"))
-            model.mm_0.weight.copy_(_get("mm.0.weight"))
-            model.mm_0.bias.copy_(_get("mm.0.bias"))
-            model.mm_2.weight.copy_(_get("mm.2.weight"))
-            model.mm_2.bias.copy_(_get("mm.2.bias"))
+            _load_affine(model.post_ln, "v.post_ln")
+            _load_affine(model.mm_0, "mm.0")
+            _load_affine(model.mm_2, "mm.2")
 
             for idx in cls.DEEPSTACK_LAYERS:
                 branch = model.deepstack[str(idx)]
                 assert isinstance(branch, _DeepStackBranch)
                 dp = f"v.deepstack.{idx}"
-                branch.norm.weight.copy_(_get(f"{dp}.norm.weight"))
-                branch.norm.bias.copy_(_get(f"{dp}.norm.bias"))
-                branch.fc1.weight.copy_(_get(f"{dp}.fc1.weight"))
-                branch.fc1.bias.copy_(_get(f"{dp}.fc1.bias"))
-                branch.fc2.weight.copy_(_get(f"{dp}.fc2.weight"))
-                branch.fc2.bias.copy_(_get(f"{dp}.fc2.bias"))
+                _load_affine(branch.norm, f"{dp}.norm")
+                _load_affine(branch.fc1, f"{dp}.fc1")
+                _load_affine(branch.fc2, f"{dp}.fc2")
 
         model.to(device="cpu", dtype=dtype)
         model.eval()
         return model
 
+    @staticmethod
     def _compute_2d_rope(
-        self, grid_h: int, grid_w: int, device: torch.device
+        grid_h: int, grid_w: int, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         head_dim = 72
         half_dim = head_dim // 4
@@ -200,14 +193,15 @@ class Qwen3VLVisionEncoder(nn.Module):
         grid_y = pos_h.view(gh_m, 2, 1, 1).expand(gh_m, 2, gw_m, 2).reshape(-1)
         grid_x = pos_w.view(1, 1, gw_m, 2).expand(gh_m, 2, gw_m, 2).reshape(-1)
 
-        freqs_y = torch.outer(grid_y, inv_freq)
-        freqs_x = torch.outer(grid_x, inv_freq)
-        freqs = torch.cat([freqs_y, freqs_x, freqs_y, freqs_x], dim=-1)
-        cos = freqs.cos().unsqueeze(0).unsqueeze(0)
-        sin = freqs.sin().unsqueeze(0).unsqueeze(0)
+        frequencies_y = torch.outer(grid_y, inv_freq)
+        frequencies_x = torch.outer(grid_x, inv_freq)
+        frequencies = torch.cat([frequencies_y, frequencies_x, frequencies_y, frequencies_x], dim=-1)
+        cos = frequencies.cos().unsqueeze(0).unsqueeze(0)
+        sin = frequencies.sin().unsqueeze(0).unsqueeze(0)
         return cos, sin
 
-    def _spatial_merge(self, tokens: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _spatial_merge(tokens: torch.Tensor) -> torch.Tensor:
         n = tokens.shape[1]
         return tokens.reshape(1, n // 4, 4608)
 
@@ -235,7 +229,7 @@ class Qwen3VLVisionEncoder(nn.Module):
         _, c, gh, gw = patches.shape
 
         pos_2d = self.position_embd.transpose(0, 1).reshape(1, 1152, 48, 48)
-        pos_interp = F.interpolate(pos_2d, size=(gh, gw), mode="bilinear", align_corners=False)
+        pos_interp = functional.interpolate(pos_2d, size=(gh, gw), mode="bilinear", align_corners=False)
         patches = patches + pos_interp
 
         x = (
@@ -255,7 +249,7 @@ class Qwen3VLVisionEncoder(nn.Module):
                 deepstack_outputs.append(self.deepstack[str(idx)](merged_ds))
 
         merged = self._spatial_merge(self.post_ln(x))
-        vision_embeds = self.mm_2(F.gelu(self.mm_0(merged)))
+        vision_embeds = self.mm_2(functional.gelu(self.mm_0(merged)))
         return vision_embeds, deepstack_outputs, (1, gh, gw)
 
 
@@ -311,12 +305,12 @@ class _Qwen3VLDecoderBlock(nn.Module):
         k = k.repeat_interleave(self.num_heads // self.num_kv_heads, dim=1)
         v = v.repeat_interleave(self.num_heads // self.num_kv_heads, dim=1)
 
-        attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        attn = functional.scaled_dot_product_attention(q, k, v, is_causal=True)
         attn = attn.transpose(1, 2).reshape(b, n, 4096)
         x = x + self.attn_output(attn)
 
         h_ffn = self.ffn_norm(x)
-        x = x + self.ffn_down(F.silu(self.ffn_gate(h_ffn)) * self.ffn_up(h_ffn))
+        x = x + self.ffn_down(functional.silu(self.ffn_gate(h_ffn)) * self.ffn_up(h_ffn))
         return x
 
 
@@ -376,14 +370,14 @@ class Qwen3VLTextEncoder(nn.Module):
         return model
 
     @classmethod
-    def _build_mrope_position_ids(
+    def _build_multimodal_rope_position_ids(
         cls,
         seq_len: int,
         image_spans: list[tuple[int, int]],
         image_grids: list[tuple[int, int, int]],
         device: torch.device,
     ) -> torch.Tensor:
-        """Build 3D M-RoPE position_ids [3, seq_len] matching qwen2vl_mrope_position_ids."""
+        """Build 3D multimodal rotary position_ids [3, seq_len] matching qwen2vl_mrope_position_ids."""
         if not image_spans:
             pos = torch.arange(seq_len, device=device, dtype=torch.float32)
             return pos.unsqueeze(0).expand(3, seq_len)
@@ -418,25 +412,25 @@ class Qwen3VLTextEncoder(nn.Module):
         return pos_ids
 
     @classmethod
-    def _compute_interleaved_mrope(
+    def _compute_interleaved_multimodal_rope(
         cls, position_ids: torch.Tensor, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute interleaved M-RoPE cos/sin in fp32 matching llama.py precompute_freqs_cis."""
+        """Compute interleaved multimodal rotary cos/sin in fp32 matching llama.py precompute_freqs_cis."""
         head_dim = 128
         theta_num = torch.arange(0, head_dim, 2, device=device, dtype=torch.float32)
         inv_freq = 1.0 / (cls.ROPE_THETA ** (theta_num / head_dim))
 
         inv_freq_exp = inv_freq[None, :, None].expand(3, -1, 1)
         pos_exp = position_ids[:, None, :].float()
-        freqs = (inv_freq_exp @ pos_exp).transpose(1, 2)  # [3, N, 64]
+        frequencies = (inv_freq_exp @ pos_exp).transpose(1, 2)  # [3, N, 64]
 
-        freqs_inter = freqs[0].clone()
+        frequencies_inter = frequencies[0].clone()
         for axis_idx, offset in ((1, 1), (2, 2)):
             length = cls.ROPE_DIMS[axis_idx] * 3
             idx = slice(offset, length, 3)
-            freqs_inter[..., idx] = freqs[axis_idx, ..., idx]
+            frequencies_inter[..., idx] = frequencies[axis_idx, ..., idx]
 
-        emb = torch.cat((freqs_inter, freqs_inter), dim=-1)  # [N, 128]
+        emb = torch.cat((frequencies_inter, frequencies_inter), dim=-1)  # [N, 128]
         cos = emb.cos().unsqueeze(0).unsqueeze(0)
         sin = emb.sin().unsqueeze(0).unsqueeze(0)
         return cos, sin
@@ -465,7 +459,7 @@ class Qwen3VLTextEncoder(nn.Module):
 
         if ref_images:
             if vision_encoder is None:
-                raise RuntimeError("Vision encoder (mmproj) is required when reference images are provided.")
+                raise RuntimeError("Vision encoder is required when reference images are provided.")
             if use_cuda:
                 vision_encoder.to(torch_device)
             try:
@@ -503,10 +497,10 @@ class Qwen3VLTextEncoder(nn.Module):
             for (start, end), v_emb in zip(image_spans, vision_embeds_list):
                 hidden[:, start:end, :] = v_emb.to(device=torch_device, dtype=dtype)
 
-            position_ids = self._build_mrope_position_ids(
+            position_ids = self._build_multimodal_rope_position_ids(
                 hidden.shape[1], image_spans, image_grids, torch_device
             )
-            cos, sin = self._compute_interleaved_mrope(position_ids, torch_device)
+            cos, sin = self._compute_interleaved_multimodal_rope(position_ids, torch_device)
 
             for layer_idx, blk in enumerate(self.blocks):
                 assert isinstance(blk, _Qwen3VLDecoderBlock)
