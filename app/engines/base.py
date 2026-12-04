@@ -7,22 +7,19 @@ class BaseInferenceEngine(ABC):
     @property
     @abstractmethod
     def is_loaded(self) -> bool:
-        """Indicates whether weights are in memory."""
-        pass
+        """Return True when model weights or runtime processes are ready in memory."""
 
     @abstractmethod
     def load_model(self) -> None:
-        """Initializes model weights onto the target compute device."""
-        pass
+        """Initialize model weights onto the target compute device."""
 
     @abstractmethod
     def unload_model(self) -> None:
-        """Frees device VRAM and garbage-collects model references."""
-        pass
+        """Release model references and free device VRAM."""
 
 
 class AudioCueProducer(ABC):
-    """Contract for text-to-audio/sound-design generation engines."""
+    """Contract for text-to-audio and sound-design synthesis engines."""
 
     @abstractmethod
     def generate_cue(
@@ -35,7 +32,7 @@ class AudioCueProducer(ABC):
         sampler_type: str = "pingpong",
         seed: int | None = None,
     ) -> str:
-        pass
+        """Generate an audio cue or soundtrack and write it to output_file_path."""
 
 
 class VoiceProducer(ABC):
@@ -54,11 +51,11 @@ class VoiceProducer(ABC):
         language: str | None = None,
         seed: int | None = None,
     ) -> str:
-        pass
+        """Synthesize speech from text, optionally cloning a reference voice."""
 
 
 class VoiceDesignProducer(ABC):
-    """Contract for engines that synthesize a novel voice from a description."""
+    """Contract for engines that synthesize a novel voice from a text description."""
 
     @abstractmethod
     def generate_voice_design(
@@ -69,7 +66,7 @@ class VoiceDesignProducer(ABC):
         cfg_scale: float = 4.0,
         seed: int | None = None,
     ) -> str:
-        pass
+        """Synthesize speech using a voice profile described by instruction."""
 
 
 class ImageProducer(ABC):
@@ -77,18 +74,18 @@ class ImageProducer(ABC):
 
     @abstractmethod
     def generate_image(
-            self,
-            prompt: str,
-            output_file_path: str,
-            width: int = 1344,
-            height: int = 768,
-            steps: int = 8,
-            cfg_scale: float = 1.0,
-            reference_image_paths: list[str] | None = None,
-            seed: int | None = None,
-            negative_prompt: str | None = None,
-            upscale: bool = False,
-            upscale_width: int | None = None,
-            upscale_height: int | None = None,
+        self,
+        prompt: str,
+        output_file_path: str,
+        width: int = 1344,
+        height: int = 768,
+        steps: int = 8,
+        cfg_scale: float = 1.0,
+        reference_image_paths: list[str] | None = None,
+        seed: int | None = None,
+        negative_prompt: str | None = None,
+        upscale: bool = False,
+        upscale_width: int | None = None,
+        upscale_height: int | None = None,
     ) -> str:
-        pass
+        """Generate or edit an image and save it atomically to output_file_path."""

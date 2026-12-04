@@ -1,23 +1,23 @@
-﻿from contextlib import contextmanager
+﻿from collections.abc import Iterator
+from contextlib import contextmanager
 import random
-from typing import Iterator
 
 import numpy as np
 import torch
 
+MAX_SEED_EXCLUSIVE = 2**32
+
+
+def resolve_seed(seed: int | None) -> int:
+    """Return a concrete 32-bit unsigned seed, generating one when seed is None or -1."""
+    if seed is None or seed == -1:
+        return random.randint(0, MAX_SEED_EXCLUSIVE - 1)
+    return seed
+
 
 @contextmanager
 def isolated_seed(seed: int | None, device: str = "cpu") -> Iterator[None]:
-    """Temporarily seed Python, NumPy and PyTorch, then restore global state.
-
-    This avoids polluting the process-wide RNG state (which would affect the
-    HTTP server and any other code using `random`, `np.random` or `torch`).
-    It also makes seeding safe if inference is ever parallelized: each call
-    restores the previous state on exit, so concurrent calls do not corrupt
-    each other's seeds.
-
-    If `seed` is None, the RNGs are left untouched (random per-call behavior).
-    """
+    """Temporarily seed Python, NumPy, and PyTorch RNGs, restoring global state on exit."""
     if seed is None:
         yield
         return
@@ -31,7 +31,7 @@ def isolated_seed(seed: int | None, device: str = "cpu") -> Iterator[None]:
 
     try:
         random.seed(seed)
-        np.random.seed(seed % (2 ** 32))
+        np.random.seed(seed % MAX_SEED_EXCLUSIVE)
         torch.manual_seed(seed)
         if device == "cuda" and torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
