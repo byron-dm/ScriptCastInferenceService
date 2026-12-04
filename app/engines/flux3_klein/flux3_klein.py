@@ -12,7 +12,7 @@ import torch
 
 from app.config import settings
 from app.engines.base import BaseInferenceEngine, ImageProducer
-from app.engines.flux3_klein_arch import (
+from app.engines.flux3_klein.flux3_klein_arch import (
     Flux3KleinTransformer,
     sample_flux3_klein,
 )
@@ -117,6 +117,7 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
 
     MAX_REFERENCE_IMAGES = 10
     DIMENSION_MINIMUM = 512
+    DIMENSION_MULTIPLE = 16
     COMFY_REPO_ID = settings.FLUX3_REPO_ID
     QWEN3VL_CONFIG_ID = "Qwen/Qwen3-VL-4B-Instruct"
 
@@ -275,9 +276,14 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
 
     @classmethod
     def _validate_dimensions(cls, width: int, height: int) -> None:
-        if width <= cls.DIMENSION_MINIMUM or height <= cls.DIMENSION_MINIMUM:
+        if width < cls.DIMENSION_MINIMUM or height < cls.DIMENSION_MINIMUM:
             raise ValueError(
-                f"width and height must be a minimum of {cls.DIMENSION_MINIMUM}. "
+                f"width and height must be at least {cls.DIMENSION_MINIMUM}. "
+                f"Received {width}x{height}."
+            )
+        if width % cls.DIMENSION_MULTIPLE != 0 or height % cls.DIMENSION_MULTIPLE != 0:
+            raise ValueError(
+                f"width and height must be multiples of {cls.DIMENSION_MULTIPLE}. "
                 f"Received {width}x{height}."
             )
 

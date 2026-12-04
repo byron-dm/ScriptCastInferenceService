@@ -8,8 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from app.engines.qwenimage.text_encoder import Qwen3VLTextEncoder, Qwen3VLVisionEncoder
-from app.engines.qwenimage.vae import QwenImageVAE
+from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder, Qwen3VLVisionEncoder
+from app.engines.qwen_image.vae import QwenImageVAE
 from app.utils.gguf_quant import (
     GGUFLinear,
     dequantize_gguf_tensor,

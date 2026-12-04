@@ -11,9 +11,9 @@ import torch
 
 from app.config import settings
 from app.engines.base import BaseInferenceEngine, ImageProducer
-from app.engines.qwenimage.dit import QwenImage21Transformer, sample_qwen_image_21
-from app.engines.qwenimage.text_encoder import Qwen3VLTextEncoder, Qwen3VLVisionEncoder
-from app.engines.qwenimage.vae import QwenImageVAE
+from app.engines.qwen_image.dit import QwenImage21Transformer, sample_qwen_image_21
+from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder, Qwen3VLVisionEncoder
+from app.engines.qwen_image.vae import QwenImageVAE
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
     prepare_output_path,

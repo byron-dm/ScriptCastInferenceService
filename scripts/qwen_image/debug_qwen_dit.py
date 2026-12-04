@@ -6,8 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 from app.config import settings
-from app.engines.qwenimage.dit import QwenImage21Transformer
-from app.engines.qwenimage.text_encoder import Qwen3VLTextEncoder
+from app.engines.qwen_image.dit import QwenImage21Transformer
+from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder
 
 device = "cuda"
 dtype = torch.bfloat16

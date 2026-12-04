@@ -22,7 +22,7 @@ from PIL import Image
 from safetensors import safe_open
 import torch
 
-from app.engines.qwenimage.vae import (
+from app.engines.qwen_image.vae import (
     QwenImageVAE,
     WanVAE,
     convert_diffusers_key,

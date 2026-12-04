@@ -9,8 +9,8 @@ from PIL import Image
 import torch
 
 from app.config import settings
-from app.engines.qwenimage.dit import QwenImage21Transformer
-from app.engines.qwenimage.vae import QwenImageVAE
+from app.engines.qwen_image.dit import QwenImage21Transformer
+from app.engines.qwen_image.vae import QwenImageVAE
 
 
 def main() -> None:
