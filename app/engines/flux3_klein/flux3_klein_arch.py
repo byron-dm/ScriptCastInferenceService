@@ -1,7 +1,7 @@
 ﻿import logging
 import math
 import time
-from typing import Any, List
+from typing import Any
 
 from einops import rearrange
 import numpy as np
@@ -10,12 +10,9 @@ import torch
 import torch.nn as nn
 from torch.nn import functional
 
+from app.utils.torch_utils import RMSNorm, flush_vram, timestep_embedding
+
 logger = logging.getLogger(__name__)
-
-
-def _flush_vram() -> None:
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
 
 def rope_1d(pos: torch.Tensor, dim: int, theta: float) -> torch.Tensor:
@@ -32,11 +29,11 @@ def rope_1d(pos: torch.Tensor, dim: int, theta: float) -> torch.Tensor:
     return rearrange(out, "b n d (i j) -> b n 1 d i j", i=2, j=2).float()
 
 
-def apply_rope_1(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    x_ = x.to(dtype=freqs_cis.dtype).reshape(*x.shape[:-1], -1, 1, 2)
-    if x_.shape[2] != 1 and freqs_cis.shape[2] != 1 and x_.shape[2] != freqs_cis.shape[2]:
-        freqs_cis = freqs_cis[:, :, : x_.shape[2]]
-    x_out = freqs_cis[..., 0] * x_[..., 0] + freqs_cis[..., 1] * x_[..., 1]
+def apply_rope_1(x: torch.Tensor, frequencies_cis: torch.Tensor) -> torch.Tensor:
+    x_ = x.to(dtype=frequencies_cis.dtype).reshape(*x.shape[:-1], -1, 1, 2)
+    if x_.shape[2] != 1 and frequencies_cis.shape[2] != 1 and x_.shape[2] != frequencies_cis.shape[2]:
+        frequencies_cis = frequencies_cis[:, :, : x_.shape[2]]
+    x_out = frequencies_cis[..., 0] * x_[..., 0] + frequencies_cis[..., 1] * x_[..., 1]
     return x_out.reshape(*x.shape).type_as(x)
 
 
@@ -54,45 +51,11 @@ class EmbedND(nn.Module):
         )
 
 
-def timestep_embedding(
-    t: torch.Tensor,
-    dim: int,
-    max_period: float = 10000.0,
-    time_factor: float = 1000.0,
-) -> torch.Tensor:
-    t = time_factor * t
-    half = dim // 2
-    freqs = torch.exp(
-        -math.log(max_period)
-        * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device)
-        / half
-    )
-    args = t[:, None].float() * freqs[None]
-    embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-    if dim % 2:
-        embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
-    if torch.is_floating_point(t):
-        embedding = embedding.to(t)
-    return embedding
-
-
-class RMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.scale = nn.Parameter(torch.ones(dim))
-        self.eps = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_float = x.float()
-        rrms = torch.rsqrt(x_float.pow(2).mean(-1, keepdim=True) + self.eps)
-        return (x_float * rrms).to(x.dtype) * self.scale
-
-
 class QKNorm(nn.Module):
     def __init__(self, dim: int) -> None:
         super().__init__()
-        self.query_norm = RMSNorm(dim, eps=1e-6)
-        self.key_norm = RMSNorm(dim, eps=1e-6)
+        self.query_norm = RMSNorm(dim, eps=1e-6, param_name="scale")
+        self.key_norm = RMSNorm(dim, eps=1e-6, param_name="scale")
 
     def forward(
         self, q: torch.Tensor, k: torch.Tensor, pe: torch.Tensor
@@ -176,10 +139,10 @@ class Flux3Block(nn.Module):
         self.pre_norm = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
 
     def forward(
-            self,
-            x: torch.Tensor,
-            spans: list[tuple[int, int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]],
-            pe: torch.Tensor,
+        self,
+        x: torch.Tensor,
+        spans: list[tuple[int, int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]],
+        pe: torch.Tensor,
     ) -> torch.Tensor:
         b, n, _ = x.shape
         shift0, scale0, _ = spans[0][2]
@@ -210,7 +173,6 @@ class Flux3Block(nn.Module):
         attn = attn.transpose(1, 2).reshape(b, n, -1)
         out = self.attn_out(attn)
 
-        # FIX: la activacion SiLU va sobre la PRIMERA mitad (antes estaba sobre la segunda)
         mlp_gate, mlp_val = mlp.chunk(2, dim=-1)
         out = out + self.mlp_out(functional.silu(mlp_gate) * mlp_val)
         del mlp
@@ -386,18 +348,18 @@ class Flux3KleinTransformer(nn.Module):
         return txt, refs
 
     def forward(
-            self,
-            x: torch.Tensor,
-            timestep: torch.Tensor,
-            context: torch.Tensor,
-            ref_latents: list[torch.Tensor] | None = None,
-            next_timestep: torch.Tensor | None = None,
+        self,
+        x: torch.Tensor,
+        timestep: torch.Tensor,
+        context: torch.Tensor,
+        ref_latents: list[torch.Tensor] | None = None,
+        next_timestep: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b, _, h, w = x.shape
         dtype, device = x.dtype, x.device
         stream_blocks = device.type == "cuda"
 
-        # FIX: el embedding del timestep se calcula en fp32 y solo después se castea
+        # Compute timestep embeddings in float32 before casting to model dtype.
         vec_target: torch.Tensor | None = None
         if self.flow_map and hasattr(self, "ref_time_in") and next_timestep is not None:
             target = next_timestep.reshape(1).to(device=device, dtype=torch.float32)
@@ -525,7 +487,6 @@ def get_flux3_schedule(num_steps: int, shift: float = 1.15) -> list[float]:
 
 
 def _vae_bn_stats(vae: Any, device: str) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Media y desviación del BatchNorm del VAE Flux 2 (None si el VAE no lo tiene)."""
     bn = getattr(vae, "bn", None)
     if bn is None:
         return None
@@ -542,7 +503,6 @@ def encode_reference_latent(
     device: str,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Codifica una imagen de referencia al espacio latente normalizado del transformer."""
     resized = image.resize((width, height), Image.Resampling.LANCZOS)
     arr = (
         torch.from_numpy(np.array(resized, dtype="float32"))
@@ -565,7 +525,6 @@ def encode_reference_latent(
 
 
 def decode_latents_to_image(vae: Any, latents: torch.Tensor, device: str) -> Image.Image:
-    """Desnormaliza los latents del transformer y los decodifica a una imagen PIL."""
     z = latents.float()
     stats = _vae_bn_stats(vae, device)
     if stats is not None:
@@ -590,7 +549,6 @@ def _predict_velocity(
     dtype: torch.dtype,
     device: str,
 ) -> torch.Tensor:
-    """Una evaluación del transformer; el timestep va en fp32."""
     return transformer(
         x=latents.to(dtype),
         timestep=torch.full((1,), t_curr, device=device, dtype=torch.float32),
@@ -610,13 +568,14 @@ def sample_flux3_klein(
     height: int,
     steps: int,
     cfg_scale: float,
-    ref_images: List[Image.Image],
+    ref_images: list[Image.Image],
     seed: int,
     device: str,
 ) -> Image.Image:
+    """Run 4-stage FLUX 3 Klein inference (text encode, ref encode, Euler denoising, VAE decode)."""
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
 
-    # 1) Texto
+    # 1) Text conditioning
     t0 = time.perf_counter()
     logger.info("FLUX 3 Klein [1/4]: encoding prompt...")
     text_encoder.to(device)
@@ -629,10 +588,10 @@ def sample_flux3_klein(
         )
     finally:
         text_encoder.to("cpu")
-        _flush_vram()
+        flush_vram()
     logger.info("FLUX 3 Klein [1/4]: prompt encoded in %.2fs", time.perf_counter() - t0)
 
-    # Los latents viven en fp32; solo se castean al entrar al transformer
+    # Latents remain in float32 during Euler integration and are cast per transformer step.
     generator = torch.Generator(device=device).manual_seed(seed)
     latents = torch.randn(
         (1, 128, height // 16, width // 16),
@@ -641,7 +600,7 @@ def sample_flux3_klein(
         dtype=torch.float32,
     )
 
-    # 2) Imágenes de referencia
+    # 2) Reference images
     ref_latents: list[torch.Tensor] | None = None
     if ref_images:
         logger.info("FLUX 3 Klein [2/4]: encoding %d reference images...", len(ref_images))
@@ -653,9 +612,9 @@ def sample_flux3_klein(
             ]
         finally:
             vae.to("cpu")
-            _flush_vram()
+            flush_vram()
 
-    # 3) Denoising (Euler)
+    # 3) Euler denoising
     sigmas = get_flux3_schedule(steps)
     logger.info("FLUX 3 Klein [3/4]: running %d denoising steps...", steps)
     transformer.move_small_heads_to(device)
@@ -667,26 +626,26 @@ def sample_flux3_klein(
                 transformer, latents, t_curr, t_next, context, ref_latents, dtype, device
             )
             if neg_context is not None:
-                uncond = _predict_velocity(
+                unconditional = _predict_velocity(
                     transformer, latents, t_curr, t_next, neg_context, ref_latents, dtype, device
                 )
-                pred = uncond + cfg_scale * (pred - uncond)
+                pred = unconditional + cfg_scale * (pred - unconditional)
             latents = latents + (t_next - t_curr) * pred
             logger.info("FLUX 3 Klein step %d/%d", i + 1, steps)
         if str(device).startswith("cuda"):
             torch.cuda.synchronize()
     finally:
         transformer.to("cpu")
-        _flush_vram()
+        flush_vram()
     logger.info("FLUX 3 Klein [3/4]: denoising finished in %.2fs", time.perf_counter() - t_loop)
 
-    # 4) Decodificación
+    # 4) VAE decode
     logger.info("FLUX 3 Klein [4/4]: decoding latent with VAE...")
     vae.to(device=device, dtype=torch.float32)
     try:
         image = decode_latents_to_image(vae, latents, device)
     finally:
         vae.to("cpu")
-        _flush_vram()
+        flush_vram()
 
     return image

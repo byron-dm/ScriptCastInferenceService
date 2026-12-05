@@ -1,5 +1,4 @@
 ﻿import logging
-import math
 from pathlib import Path
 import time
 
@@ -15,23 +14,9 @@ from app.utils.gguf_quant import (
     dequantize_gguf_tensor,
     read_gguf_tensors,
 )
+from app.utils.torch_utils import RMSNorm, flush_vram, timestep_embedding
 
 logger = logging.getLogger(__name__)
-
-
-class _RMSNorm(nn.Module):
-    """Standard RMSNorm matching comfy.ops.RMSNorm."""
-
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
-        self.eps = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_fp32 = x.float()
-        return (x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(
-            dtype=x.dtype
-        ) * self.weight
 
 
 class _ZeroCenteredRMSNorm(nn.Module):
@@ -49,20 +34,7 @@ class _ZeroCenteredRMSNorm(nn.Module):
         return (x_fp32 * norm * w).to(dtype=x.dtype)
 
 
-def _timestep_embedding(t: torch.Tensor, dim: int = 256, max_period: float = 10000.0) -> torch.Tensor:
-    t_scaled = t * 1000.0
-    half = dim // 2
-    frequencies = torch.exp(
-        -math.log(max_period)
-        * torch.arange(0, half, dtype=torch.float32, device=t.device)
-        / half
-    )
-    args = t_scaled[:, None].float() * frequencies[None]
-    return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-
-
 def _rope_1d_complex(pos: torch.Tensor, dim: int, theta: float = 10000.0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute interleaved 2D rotation cos/sin pairs matching ComfyUI EmbedND."""
     half = dim // 2
     scale = torch.linspace(0, (dim - 2) / dim, steps=half, dtype=torch.float64, device=pos.device)
     omega = (1.0 / (theta ** scale)).float()
@@ -73,7 +45,6 @@ def _rope_1d_complex(pos: torch.Tensor, dim: int, theta: float = 10000.0) -> tup
 def _apply_multimodal_rope(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    """Apply interleaved complex rotary embedding matching ComfyUI apply_rope1."""
     x_pairs = x.float().reshape(*x.shape[:-1], -1, 2)
     x_re, x_im = x_pairs[..., 0], x_pairs[..., 1]
     out_re = x_re * cos - x_im * sin
@@ -101,7 +72,7 @@ class _TimestepProjEmbeddings(nn.Module):
         self.linear_2 = GGUFLinear(embedding_dim, embedding_dim, has_bias=False)
 
     def forward(self, timestep: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        emb = _timestep_embedding(timestep.float(), 256).to(dtype=dtype)
+        emb = timestep_embedding(timestep.float(), 256).to(dtype=dtype)
         return self.linear_2(functional.silu(self.linear_1(emb)))
 
 
@@ -117,8 +88,8 @@ class _QwenImage21TransformerBlock(nn.Module):
         self.attn_q = GGUFLinear(dim, dim, has_bias=False)
         self.attn_k = GGUFLinear(dim, dim, has_bias=False)
         self.attn_v = GGUFLinear(dim, dim, has_bias=False)
-        self.norm_q = _RMSNorm(head_dim, eps=1e-6)
-        self.norm_k = _RMSNorm(head_dim, eps=1e-6)
+        self.norm_q = RMSNorm(head_dim, eps=1e-6, param_name="weight")
+        self.norm_k = RMSNorm(head_dim, eps=1e-6, param_name="weight")
         self.attn_out = GGUFLinear(dim, dim, has_bias=False)
 
         self.img_norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
@@ -262,8 +233,8 @@ class QwenImage21Transformer(nn.Module):
         for i, blk in enumerate(model.blocks):
             assert isinstance(blk, _QwenImage21TransformerBlock)
             bp = f"{prefix}.transformer_blocks.{i}"
-            _load_dense(blk.norm_q.weight, f"{bp}.attn.norm_q.weight")
-            _load_dense(blk.norm_k.weight, f"{bp}.attn.norm_k.weight")
+            _load_dense(getattr(blk.norm_q, "weight"), f"{bp}.attn.norm_q.weight")
+            _load_dense(getattr(blk.norm_k, "weight"), f"{bp}.attn.norm_k.weight")
             _load_quant(blk.attn_q, f"{bp}.attn.to_q.weight")
             _load_quant(blk.attn_k, f"{bp}.attn.to_k.weight")
             _load_quant(blk.attn_v, f"{bp}.attn.to_v.weight")
@@ -303,10 +274,9 @@ class QwenImage21Transformer(nn.Module):
         torch.Tensor,
         list[tuple[int, int, torch.Tensor | None]],
     ]:
-        """Build sequence splicing each reference image at its image_slot, target image last."""
         device = x.device
         target_h, target_w = x.shape[-2:]
-        txt = self.txt_in(txt_embeds)  # [B, T, 4096]
+        txt = self.txt_in(txt_embeds)
         txt_len = txt.shape[1]
 
         slots = (image_slots + [txt_len] * len(ref_latents))[: len(ref_latents)]
@@ -416,7 +386,6 @@ class QwenImage21Transformer(nn.Module):
 
 
 def _get_qwen_flow_schedule(num_steps: int, shift: float = 3.0) -> list[float]:
-    """Flow-matching schedule with AuraFlow/Qwen-Image time-shift."""
     timesteps = torch.linspace(1.0, 0.0, num_steps + 1)
     shifted = torch.where(
         timesteps >= 1.0,
@@ -445,6 +414,7 @@ def sample_qwen_image_21(
     seed: int,
     device: str,
 ) -> Image.Image:
+    """Run 4-stage Qwen Image 2.1 inference (multimodal encode, ref VAE, Euler denoising, decode)."""
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     latent_h = height // QwenImageVAE.SPATIAL_DOWNSAMPLE
     latent_w = width // QwenImageVAE.SPATIAL_DOWNSAMPLE
@@ -483,8 +453,7 @@ def sample_qwen_image_21(
             ]
         finally:
             vae.to("cpu")
-            if str(device).startswith("cuda"):
-                torch.cuda.empty_cache()
+            flush_vram()
 
     # 3) Euler Flow-Matching Denoising Loop
     generator = torch.Generator(device=device).manual_seed(seed)
@@ -529,8 +498,7 @@ def sample_qwen_image_21(
             torch.cuda.synchronize()
     finally:
         transformer.to("cpu")
-        if str(device).startswith("cuda"):
-            torch.cuda.empty_cache()
+        flush_vram()
     logger.info("Qwen Image 2.1 [3/4]: denoising finished in %.2fs", time.perf_counter() - t_loop)
 
     # 4) VAE Decode
@@ -540,7 +508,6 @@ def sample_qwen_image_21(
         image = vae.decode_latents(latents, normalized=True)
     finally:
         vae.to("cpu")
-        if str(device).startswith("cuda"):
-            torch.cuda.empty_cache()
+        flush_vram()
 
     return image
