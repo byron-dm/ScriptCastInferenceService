@@ -1,4 +1,4 @@
-﻿from typing import Dict, List, Type, TypeVar
+﻿from typing import TypeVar
 
 from app.engines.base import BaseInferenceEngine
 from app.engines.breeze import BreezeEngine
@@ -15,50 +15,55 @@ class EngineManager:
     """Manages lifecycle and routing for registered inference engines."""
 
     def __init__(self) -> None:
-        self._engines: Dict[str, BaseInferenceEngine] = {
+        self._engines: dict[str, BaseInferenceEngine] = {
             "stable-audio-3": StableAudioEngine(),
             "tangoflux": TangoFluxEngine(),
             "breeze": BreezeEngine(),
             "omnivoice": OmniVoiceEngine(),
             "flux3-klein": Flux3KleinEngine(),
-            "qwen-image": QwenImageEngine()
+            "qwen-image": QwenImageEngine(),
         }
 
-    def get_engine_by_type(self, engine_name: str, expected_type: Type[T]) -> T:
+    def _require_engine(self, engine_name: str) -> BaseInferenceEngine:
         if engine_name not in self._engines:
             available = ", ".join(self._engines.keys())
             raise ValueError(
                 f"Engine '{engine_name}' not registered. Available: {available}"
             )
+        return self._engines[engine_name]
 
-        engine = self._engines[engine_name]
+    def get_engine_by_type(self, engine_name: str, expected_type: type[T]) -> T:
+        """Return a registered engine verified to implement expected_type."""
+        engine = self._require_engine(engine_name)
         if not isinstance(engine, expected_type):
+            supported = ", ".join(self.get_engines_by_interface(expected_type))
             raise TypeError(
-                f"Engine '{engine_name}' does not implement {expected_type.__name__}"
+                f"Engine '{engine_name}' does not support {expected_type.__name__}. "
+                f"Supported engines: {supported}"
             )
-
         return engine
 
-    def get_engines_by_interface(self, expected_type: Type[T]) -> List[str]:
-        """Return a list of engine names that implement the given interface."""
+    def get_engines_by_interface(self, expected_type: type[T]) -> list[str]:
+        """Return registered engine names implementing expected_type."""
         return [
             name for name, engine in self._engines.items()
             if isinstance(engine, expected_type)
         ]
 
-    def get_status(self) -> dict:
+    def get_status(self) -> dict[str, bool]:
+        """Return load status keyed by registered engine name."""
         return {
             name: engine.is_loaded for name, engine in self._engines.items()
         }
 
     def unload_engine(self, engine_name: str) -> None:
         """Unload a specific engine to free VRAM."""
-        if engine_name not in self._engines:
-            available = ", ".join(self._engines.keys())
-            raise ValueError(
-                f"Engine '{engine_name}' not registered. Available: {available}"
-            )
-        self._engines[engine_name].unload_model()
+        self._require_engine(engine_name).unload_model()
+
+    def unload_all(self) -> None:
+        """Unload all registered engines to free VRAM."""
+        for engine in self._engines.values():
+            engine.unload_model()
 
 
 engine_manager = EngineManager()

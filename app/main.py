@@ -1,7 +1,8 @@
 ﻿import logging
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from app.config import settings
@@ -12,6 +13,10 @@ from app.engines.base import (
     VoiceProducer,
 )
 from app.engines.manager import engine_manager
+from app.utils.io_utils import (
+    SUPPORTED_AUDIO_EXTENSIONS,
+    SUPPORTED_IMAGE_EXTENSIONS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,14 +30,51 @@ app = FastAPI(
 )
 
 MAX_AUDIO_DURATION_SECONDS = 300.0
-SUPPORTED_AUDIO_EXTENSIONS = {".wav", ".flac"}
-SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _validate_output_file_path(
+    raw_path: str, allowed_extensions: frozenset[str]
+) -> str:
+    path = Path(raw_path)
+    if not path.is_absolute():
+        raise ValueError("output_file_path must be an absolute path")
+    if path.suffix.lower() not in allowed_extensions:
+        raise ValueError(
+            f"output_file_path must end with {', '.join(sorted(allowed_extensions))}"
+        )
+    return raw_path
+
+
+# --- Exception Handlers ---
+
+
+@app.exception_handler(ValueError)
+@app.exception_handler(TypeError)
+def handle_client_error(_request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(Exception)
+def handle_internal_error(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 # --- DTOs ---
 
 
-class RenderAudioRequest(BaseModel):
+class _AudioOutputRequest(BaseModel):
+    output_file_path: str = Field(
+        ..., description="Target file path (.flac or .wav)"
+    )
+
+    @field_validator("output_file_path")
+    @classmethod
+    def validate_output_path(cls, v: str) -> str:
+        return _validate_output_file_path(v, SUPPORTED_AUDIO_EXTENSIONS)
+
+
+class RenderAudioRequest(_AudioOutputRequest):
     engine_name: str = Field(
         default="stable-audio-3", description="Target sound/cue engine"
     )
@@ -45,34 +87,18 @@ class RenderAudioRequest(BaseModel):
         le=MAX_AUDIO_DURATION_SECONDS,
         description="Duration in seconds",
     )
-    output_file_path: str = Field(
-        ..., description="Target file path (.flac or .wav)"
-    )
     seed: int | None = Field(default=None, description="Signed 32-bit seed")
     steps: int = Field(default=8, ge=1, le=250, description="Inference steps")
     cfg_scale: float = Field(default=1.0, ge=1.0, le=15.0)
     sampler_type: str = Field(default="pingpong")
 
-    @field_validator("output_file_path")
-    @classmethod
-    def validate_output_path(cls, v: str) -> str:
-        p = Path(v)
-        if not p.is_absolute():
-            raise ValueError("output_file_path must be an absolute path")
-        if p.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
-            raise ValueError("output_file_path must end with .wav or .flac")
-        return v
 
-
-class RenderVoiceCloneRequest(BaseModel):
+class RenderVoiceCloneRequest(_AudioOutputRequest):
     engine_name: str = Field(
         default="breeze",
         description="Voice cloning engine. Available engines are derived dynamically.",
     )
     text: str = Field(..., min_length=1, description="Speech content to synthesize")
-    output_file_path: str = Field(
-        ..., description="Target file path (.flac or .wav)"
-    )
     reference_audio_path: str = Field(
         ..., description="Absolute path to the reference audio to clone"
     )
@@ -113,7 +139,7 @@ class RenderVoiceCloneRequest(BaseModel):
     seed: int | None = Field(default=None, description="Seed; -1 or null = random")
 
 
-class RenderVoiceDesignRequest(BaseModel):
+class RenderVoiceDesignRequest(_AudioOutputRequest):
     engine_name: str = Field(
         default="breeze",
         description="Voice design engine. Available engines are derived dynamically.",
@@ -123,9 +149,6 @@ class RenderVoiceDesignRequest(BaseModel):
         ...,
         min_length=1,
         description="Description of the target voice and delivery style",
-    )
-    output_file_path: str = Field(
-        ..., description="Target file path (.flac or .wav)"
     )
     cfg_scale: float = Field(
         default=4.0, ge=0.1, le=10.0, description="CFG scale for instruction adherence"
@@ -188,14 +211,7 @@ class RenderImageRequest(BaseModel):
     @field_validator("output_file_path")
     @classmethod
     def validate_output_path(cls, v: str) -> str:
-        p = Path(v)
-        if not p.is_absolute():
-            raise ValueError("output_file_path must be an absolute path")
-        if p.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
-            raise ValueError(
-                "output_file_path must end with .png, .jpg, .jpeg, or .webp"
-            )
-        return v
+        return _validate_output_file_path(v, SUPPORTED_IMAGE_EXTENSIONS)
 
 
 class RenderResponse(BaseModel):
@@ -207,7 +223,7 @@ class RenderResponse(BaseModel):
 
 
 @app.get("/health")
-def health_check():
+def health_check() -> dict:
     return {
         "status": "healthy",
         "engines": engine_manager.get_status(),
@@ -217,156 +233,85 @@ def health_check():
 
 
 @app.post("/unload/{engine_name}")
-def unload_engine(engine_name: str):
-    """Unload a specific engine to free VRAM."""
-    try:
-        engine_manager.unload_engine(engine_name)
-        return {"status": "success", "message": f"Engine '{engine_name}' unloaded."}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.exception("Unhandled error while unloading engine '%s'", engine_name)
-        raise HTTPException(status_code=500, detail=str(exc))
+def unload_engine(engine_name: str) -> dict[str, str]:
+    engine_manager.unload_engine(engine_name)
+    return {"status": "success", "message": f"Engine '{engine_name}' unloaded."}
 
 
 @app.post("/unload_all")
-def unload_all_engines():
-    """Unload all registered engines to free VRAM."""
-    try:
-        for name in engine_manager.get_status().keys():
-            engine_manager.unload_engine(name)
-        return {"status": "success", "message": "All engines unloaded."}
-    except Exception as exc:
-        logger.exception("Unhandled error while unloading all engines")
-        raise HTTPException(status_code=500, detail=str(exc))
+def unload_all_engines() -> dict[str, str]:
+    engine_manager.unload_all()
+    return {"status": "success", "message": "All engines unloaded."}
 
 
 @app.post("/render_audio", response_model=RenderResponse)
-def render_audio(request: RenderAudioRequest):
-    try:
-        engine = engine_manager.get_engine_by_type(
-            request.engine_name, AudioCueProducer
-        )
-        saved_path = engine.generate_cue(
-            prompt=request.prompt,
-            duration_seconds=request.duration_seconds,
-            output_file_path=request.output_file_path,
-            steps=request.steps,
-            cfg_scale=request.cfg_scale,
-            sampler_type=request.sampler_type,
-            seed=request.seed,
-        )
-        return RenderResponse(status="success", file_path=saved_path)
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.exception(
-            "Unhandled error during audio rendering (engine='%s')",
-            request.engine_name,
-        )
-        raise HTTPException(status_code=500, detail=str(exc))
+def render_audio(request: RenderAudioRequest) -> RenderResponse:
+    engine = engine_manager.get_engine_by_type(
+        request.engine_name, AudioCueProducer
+    )
+    saved_path = engine.generate_cue(
+        prompt=request.prompt,
+        duration_seconds=request.duration_seconds,
+        output_file_path=request.output_file_path,
+        steps=request.steps,
+        cfg_scale=request.cfg_scale,
+        sampler_type=request.sampler_type,
+        seed=request.seed,
+    )
+    return RenderResponse(status="success", file_path=saved_path)
 
 
 @app.post("/render_voice_clone", response_model=RenderResponse)
-def render_voice_clone(request: RenderVoiceCloneRequest):
-    try:
-        available_engines = engine_manager.get_engines_by_interface(VoiceProducer)
-        if request.engine_name not in available_engines:
-            raise ValueError(
-                f"Unsupported voice cloning engine '{request.engine_name}'. "
-                f"Available: {', '.join(available_engines)}"
-            )
-
-        engine = engine_manager.get_engine_by_type(
-            request.engine_name, VoiceProducer
-        )
-        saved_path = engine.generate_voice(
-            text=request.text,
-            output_file_path=request.output_file_path,
-            reference_audio_path=request.reference_audio_path,
-            reference_text=request.reference_text,
-            instruction=request.instruction,
-            cfg_scale=request.cfg_scale,
-            speed=request.speed,
-            language=request.language,
-            seed=request.seed,
-        )
-        return RenderResponse(status="success", file_path=saved_path)
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.exception(
-            "Unhandled error during voice clone rendering (engine='%s')",
-            request.engine_name,
-        )
-        raise HTTPException(status_code=500, detail=str(exc))
+def render_voice_clone(request: RenderVoiceCloneRequest) -> RenderResponse:
+    engine = engine_manager.get_engine_by_type(
+        request.engine_name, VoiceProducer
+    )
+    saved_path = engine.generate_voice(
+        text=request.text,
+        output_file_path=request.output_file_path,
+        reference_audio_path=request.reference_audio_path,
+        reference_text=request.reference_text,
+        instruction=request.instruction,
+        cfg_scale=request.cfg_scale,
+        speed=request.speed,
+        language=request.language,
+        seed=request.seed,
+    )
+    return RenderResponse(status="success", file_path=saved_path)
 
 
 @app.post("/render_voice_design", response_model=RenderResponse)
-def render_voice_design(request: RenderVoiceDesignRequest):
-    try:
-        available_engines = engine_manager.get_engines_by_interface(VoiceDesignProducer)
-        if request.engine_name not in available_engines:
-            raise ValueError(
-                f"Voice design is only supported by: "
-                f"{', '.join(available_engines)}. "
-                f"Received engine_name='{request.engine_name}'."
-            )
-
-        engine = engine_manager.get_engine_by_type(
-            request.engine_name, VoiceDesignProducer
-        )
-        saved_path = engine.generate_voice_design(
-            text=request.text,
-            instruction=request.instruction,
-            output_file_path=request.output_file_path,
-            cfg_scale=request.cfg_scale,
-            seed=request.seed,
-        )
-        return RenderResponse(status="success", file_path=saved_path)
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.exception(
-            "Unhandled error during voice design rendering (engine='%s')",
-            request.engine_name,
-        )
-        raise HTTPException(status_code=500, detail=str(exc))
+def render_voice_design(request: RenderVoiceDesignRequest) -> RenderResponse:
+    engine = engine_manager.get_engine_by_type(
+        request.engine_name, VoiceDesignProducer
+    )
+    saved_path = engine.generate_voice_design(
+        text=request.text,
+        instruction=request.instruction,
+        output_file_path=request.output_file_path,
+        cfg_scale=request.cfg_scale,
+        seed=request.seed,
+    )
+    return RenderResponse(status="success", file_path=saved_path)
 
 
 @app.post("/render_image", response_model=RenderResponse)
-def render_image(request: RenderImageRequest):
-    try:
-        available_engines = engine_manager.get_engines_by_interface(ImageProducer)
-        if request.engine_name not in available_engines:
-            raise ValueError(
-                f"Unsupported image generation engine '{request.engine_name}'. "
-                f"Available: {', '.join(available_engines)}"
-            )
-
-        engine = engine_manager.get_engine_by_type(
-            request.engine_name, ImageProducer
-        )
-        saved_path = engine.generate_image(
-            prompt=request.prompt,
-            output_file_path=request.output_file_path,
-            width=request.width,
-            height=request.height,
-            steps=request.steps,
-            cfg_scale=request.cfg_scale,
-            reference_image_paths=request.reference_image_paths,
-            seed=request.seed,
-            negative_prompt=request.negative_prompt,
-            upscale=request.upscale,
-            upscale_width=request.upscale_width,
-            upscale_height=request.upscale_height,
-        )
-        return RenderResponse(status="success", file_path=saved_path)
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        logger.exception(
-            "Unhandled error during image rendering (engine='%s')",
-            request.engine_name,
-        )
-        raise HTTPException(status_code=500, detail=str(exc))
+def render_image(request: RenderImageRequest) -> RenderResponse:
+    engine = engine_manager.get_engine_by_type(
+        request.engine_name, ImageProducer
+    )
+    saved_path = engine.generate_image(
+        prompt=request.prompt,
+        output_file_path=request.output_file_path,
+        width=request.width,
+        height=request.height,
+        steps=request.steps,
+        cfg_scale=request.cfg_scale,
+        reference_image_paths=request.reference_image_paths,
+        seed=request.seed,
+        negative_prompt=request.negative_prompt,
+        upscale=request.upscale,
+        upscale_width=request.upscale_width,
+        upscale_height=request.upscale_height,
+    )
+    return RenderResponse(status="success", file_path=saved_path)
