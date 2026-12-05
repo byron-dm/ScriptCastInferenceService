@@ -1,9 +1,6 @@
-﻿import importlib
-import logging
+﻿import logging
 from pathlib import Path
-import shutil
 import threading
-from typing import Any
 
 import torch
 
@@ -14,12 +11,14 @@ from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder, Qwen3VLVisio
 from app.engines.qwen_image.vae import QwenImageVAE
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
+    download_hf_artifacts,
     load_reference_images,
     prepare_output_path,
     validate_image_dimensions,
     write_image_atomically,
 )
 from app.utils.seeding import resolve_seed
+from app.utils.torch_utils import flush_vram
 from app.utils.upscale import maybe_upscale_image
 
 logger = logging.getLogger(__name__)
@@ -52,86 +51,17 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             and self._vae is not None
         )
 
-    @staticmethod
-    def _download_matching_artifact(
-        hf_hub: Any,
-        api: Any,
-        repo_id: str,
-        pattern: str,
-        dest_path: Path,
-        staging_dir: Path,
-    ) -> None:
-        if dest_path.is_file() and dest_path.stat().st_size > 0:
-            return
-
-        repo_files = api.list_repo_files(repo_id=repo_id)
-        matches = [f for f in repo_files if pattern.lower() in f.lower()]
-        if not matches:
-            raise FileNotFoundError(
-                f"No file matching '{pattern}' found in '{repo_id}'. Available: {repo_files}"
-            )
-
-        hf_filename = sorted(matches, key=len)[0]
-        logger.info("Downloading %s (%s) -> %s...", repo_id, hf_filename, dest_path)
-        downloaded = hf_hub.hf_hub_download(
-            repo_id=repo_id,
-            filename=hf_filename,
-            local_dir=str(staging_dir),
-        )
-        shutil.move(downloaded, str(dest_path))
-
     def _ensure_artifacts(self) -> tuple[Path, Path, Path, Path]:
-        self._model_dir.mkdir(parents=True, exist_ok=True)
-        unet_path = self._model_dir / settings.QWEN_IMAGE_UNET_FILENAME
-        te_path = self._model_dir / settings.QWEN_IMAGE_TE_FILENAME
-        vision_proj_path = self._model_dir / settings.QWEN_IMAGE_MMPROJ_FILENAME
-        vae_path = self._model_dir / settings.QWEN_IMAGE_VAE_FILENAME
-
-        required_paths = (unet_path, te_path, vision_proj_path, vae_path)
-        if all(p.is_file() and p.stat().st_size > 0 for p in required_paths):
-            return unet_path, te_path, vision_proj_path, vae_path
-
-        hf_hub = importlib.import_module("huggingface_hub")
-        api = hf_hub.HfApi(token=settings.HF_TOKEN)
-        staging_dir = self._model_dir / ".hf_staging"
-
-        try:
-            self._download_matching_artifact(
-                hf_hub,
-                api,
-                settings.QWEN_IMAGE_UNET_REPO_ID,
-                settings.QWEN_IMAGE_UNET_QUANT_PATTERN,
-                unet_path,
-                staging_dir,
-            )
-            self._download_matching_artifact(
-                hf_hub,
-                api,
-                settings.QWEN_IMAGE_TE_REPO_ID,
-                settings.QWEN_IMAGE_TE_QUANT_PATTERN,
-                te_path,
-                staging_dir,
-            )
-            self._download_matching_artifact(
-                hf_hub,
-                api,
-                settings.QWEN_IMAGE_TE_REPO_ID,
-                settings.QWEN_IMAGE_MMPROJ_PATTERN,
-                vision_proj_path,
-                staging_dir,
-            )
-            self._download_matching_artifact(
-                hf_hub,
-                api,
-                settings.QWEN_IMAGE_VAE_REPO_ID,
-                settings.QWEN_IMAGE_VAE_PATTERN,
-                vae_path,
-                staging_dir,
-            )
-        finally:
-            if staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
-
+        unet_path, te_path, vision_proj_path, vae_path = download_hf_artifacts(
+            self._model_dir,
+            (
+                (settings.QWEN_IMAGE_UNET_REPO_ID, settings.QWEN_IMAGE_UNET_FILENAME, None, settings.QWEN_IMAGE_UNET_QUANT_PATTERN),
+                (settings.QWEN_IMAGE_TE_REPO_ID, settings.QWEN_IMAGE_TE_FILENAME, None, settings.QWEN_IMAGE_TE_QUANT_PATTERN),
+                (settings.QWEN_IMAGE_TE_REPO_ID, settings.QWEN_IMAGE_MMPROJ_FILENAME, None, settings.QWEN_IMAGE_MMPROJ_PATTERN),
+                (settings.QWEN_IMAGE_VAE_REPO_ID, settings.QWEN_IMAGE_VAE_FILENAME, None, settings.QWEN_IMAGE_VAE_PATTERN),
+            ),
+            token=settings.HF_TOKEN,
+        )
         return unet_path, te_path, vision_proj_path, vae_path
 
     def load_model(self) -> None:
@@ -168,8 +98,7 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             self._text_encoder = None
             self._vision_encoder = None
             self._vae = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            flush_vram()
 
     def generate_image(
         self,

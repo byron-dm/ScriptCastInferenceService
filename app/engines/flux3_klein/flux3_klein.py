@@ -1,7 +1,6 @@
 ﻿import importlib
 import logging
 from pathlib import Path
-import shutil
 import threading
 from typing import Any
 
@@ -18,12 +17,14 @@ from app.engines.flux3_klein.flux3_klein_arch import (
 from app.utils.convrot_quant import load_comfy_quant_checkpoint
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
+    download_hf_artifacts,
     load_reference_images,
     prepare_output_path,
     validate_image_dimensions,
     write_image_atomically,
 )
 from app.utils.seeding import resolve_seed
+from app.utils.torch_utils import flush_vram
 from app.utils.upscale import maybe_upscale_image
 
 logger = logging.getLogger(__name__)
@@ -145,34 +146,16 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
             and self._vae is not None
         )
 
-    def _download_from_subfolder(self, hf_hub: Any, hf_path: str, dest_path: Path) -> None:
-        if dest_path.is_file() and dest_path.stat().st_size > 0:
-            return
-
-        logger.info("Downloading %s -> %s...", hf_path, dest_path)
-        staging_dir = self._model_dir / ".hf_staging"
-        try:
-            downloaded = hf_hub.hf_hub_download(
-                repo_id=self.COMFY_REPO_ID,
-                filename=hf_path,
-                local_dir=str(staging_dir),
-            )
-            shutil.move(downloaded, str(dest_path))
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-
     def _ensure_artifacts(self) -> tuple[Path, Path, Path]:
-        self._model_dir.mkdir(parents=True, exist_ok=True)
-        unet_path = self._model_dir / settings.FLUX3_UNET_FILENAME
-        te_path = self._model_dir / settings.FLUX3_TEXT_ENCODER_FILENAME
-        vae_path = self._model_dir / settings.FLUX3_VAE_FILENAME
-
-        hf_hub = importlib.import_module("huggingface_hub")
-
-        self._download_from_subfolder(hf_hub, settings.FLUX3_UNET_HF_PATH, unet_path)
-        self._download_from_subfolder(hf_hub, settings.FLUX3_TEXT_ENCODER_HF_PATH, te_path)
-        self._download_from_subfolder(hf_hub, settings.FLUX3_VAE_HF_PATH, vae_path)
-
+        unet_path, te_path, vae_path = download_hf_artifacts(
+            self._model_dir,
+            (
+                (self.COMFY_REPO_ID, settings.FLUX3_UNET_FILENAME, settings.FLUX3_UNET_HF_PATH, None),
+                (self.COMFY_REPO_ID, settings.FLUX3_TEXT_ENCODER_FILENAME, settings.FLUX3_TEXT_ENCODER_HF_PATH, None),
+                (self.COMFY_REPO_ID, settings.FLUX3_VAE_FILENAME, settings.FLUX3_VAE_HF_PATH, None),
+            ),
+            token=settings.HF_TOKEN,
+        )
         return unet_path, te_path, vae_path
 
     def load_model(self) -> None:
@@ -273,8 +256,7 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
             self._text_encoder = None
             self._tokenizer = None
             self._vae = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            flush_vram()
 
     def generate_image(
         self,

@@ -1,10 +1,16 @@
-﻿import os
+﻿import importlib
+import logging
+import os
 from pathlib import Path
+import shutil
 import tempfile
 
 import numpy as np
+from collections.abc import Iterable
 from PIL import Image
 import soundfile as sf
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_AUDIO_EXTENSIONS = frozenset({".wav", ".flac"})
 SUPPORTED_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -85,6 +91,78 @@ def load_reference_images(
         with Image.open(img_path) as opened:
             images.append(opened.convert("RGB"))
     return images
+
+
+def download_hf_artifact(
+    repo_id: str,
+    dest_path: Path,
+    *,
+    filename: str | None = None,
+    pattern: str | None = None,
+    token: str | None = None,
+) -> Path:
+    """Download a Hugging Face Hub file (by exact path or substring pattern) into dest_path."""
+    if dest_path.is_file() and dest_path.stat().st_size > 0:
+        return dest_path
+
+    if filename is None and pattern is None:
+        raise ValueError("Either 'filename' or 'pattern' must be provided.")
+
+    hf_hub = importlib.import_module("huggingface_hub")
+    resolved_filename = filename
+    if resolved_filename is None:
+        assert pattern is not None
+        api = hf_hub.HfApi(token=token)
+        repo_files = api.list_repo_files(repo_id=repo_id)
+        matches = [f for f in repo_files if pattern.lower() in f.lower()]
+        if not matches:
+            raise FileNotFoundError(
+                f"No file matching '{pattern}' found in '{repo_id}'. Available: {repo_files}"
+            )
+        resolved_filename = sorted(matches, key=len)[0]
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = dest_path.parent / ".hf_staging"
+    logger.info("Downloading %s (%s) -> %s...", repo_id, resolved_filename, dest_path)
+    try:
+        downloaded = hf_hub.hf_hub_download(
+            repo_id=repo_id,
+            filename=resolved_filename,
+            local_dir=str(staging_dir),
+            token=token,
+        )
+        shutil.move(downloaded, str(dest_path))
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    return dest_path
+
+def download_hf_artifacts(
+    model_dir: Path,
+    artifacts: Iterable[tuple[str, str, str | None, str | None]],
+    *,
+    token: str | None = None,
+) -> tuple[Path, ...]:
+    """Ensure model_dir exists and download a sequence of (repo_id, local_name, filename, pattern) specs."""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    return tuple(
+        download_hf_artifact(
+            repo_id,
+            model_dir / local_name,
+            filename=filename,
+            pattern=pattern,
+            token=token,
+        )
+        for repo_id, local_name, filename, pattern in artifacts
+    )
+
+def normalize_audio_peaks(audio: np.ndarray) -> np.ndarray:
+    """Peak-normalize a float32 audio array and clamp samples to [-1.0, 1.0]."""
+    max_val = float(np.max(np.abs(audio)))
+    if max_val > 0.0:
+        audio = audio / max_val
+    return np.clip(audio, -1.0, 1.0)
 
 
 def _create_temp_sibling(dest_path: Path) -> str:

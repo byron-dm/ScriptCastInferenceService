@@ -1,16 +1,20 @@
-﻿import threading
+﻿import importlib
 from pathlib import Path
+import threading
 
-import importlib
 import numpy as np
 import torch
 
 from app.config import settings
 from app.engines.base import BaseInferenceEngine, VoiceProducer
-from app.utils.io_utils import prepare_output_path, write_audio_atomically
+from app.utils.io_utils import (
+    normalize_audio_peaks,
+    prepare_output_path,
+    write_audio_atomically,
+)
 from app.utils.seeding import isolated_seed
+from app.utils.torch_utils import flush_vram
 
-# OmniVoice language names as expected by model.generate().
 SUPPORTED_LANGUAGES = frozenset(
     {
         "english", "spanish", "chinese", "japanese", "korean",
@@ -28,7 +32,6 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
         self._model = None
         self._device: str = settings.DEVICE
         # `_lock` protects load/unload; `_infer_lock` serializes generation.
-        # The model instance is not thread-safe for concurrent forward passes.
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
 
@@ -69,20 +72,19 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
     def unload_model(self) -> None:
         with self._lock:
             self._model = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            flush_vram()
 
     def generate_voice(
-            self,
-            text: str,
-            output_file_path: str,
-            reference_audio_path: str | None = None,
-            reference_text: str | None = None,
-            instruction: str | None = None,
-            cfg_scale: float = 4.0,
-            speed: float = 1.0,
-            language: str | None = None,
-            seed: int | None = None,
+        self,
+        text: str,
+        output_file_path: str,
+        reference_audio_path: str | None = None,
+        reference_text: str | None = None,
+        instruction: str | None = None,
+        cfg_scale: float = 4.0,
+        speed: float = 1.0,
+        language: str | None = None,
+        seed: int | None = None,
     ) -> str:
         if not text or not text.strip():
             raise ValueError("text cannot be empty")
@@ -98,11 +100,8 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
                 f"Use one of: {', '.join(sorted(SUPPORTED_LANGUAGES))}"
             )
 
-        # `instruction` and `cfg_scale` are accepted but ignored.
-        # OmniVoice has no style-instruction mode; use Breeze for that.
         dest_path = prepare_output_path(output_file_path)
 
-        # Serialize generation: the model is not thread-safe.
         with self._infer_lock:
             if not self.is_loaded:
                 self.load_model()
@@ -119,14 +118,12 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
             if language:
                 generate_kwargs["language"] = language.lower()
 
-            # Apply seed isolated from the global RNG state.
             with isolated_seed(
-                    None if seed is None or seed == -1 else seed,
-                    device=self._device,
+                None if seed is None or seed == -1 else seed,
+                device=self._device,
             ):
                 audio = self._model.generate(**generate_kwargs)
 
-            # OmniVoice returns a list of np.ndarray chunks.
             if isinstance(audio, list):
                 audio_np = np.concatenate(
                     [np.asarray(a, dtype=np.float32).squeeze() for a in audio]
@@ -139,14 +136,8 @@ class OmniVoiceEngine(BaseInferenceEngine, VoiceProducer):
             if audio_np.size == 0:
                 raise RuntimeError("OmniVoice produced no audio")
 
-            max_val = float(np.max(np.abs(audio_np)))
-            if max_val > 0:
-                audio_np = audio_np / max_val
-            audio_np = np.clip(audio_np, -1.0, 1.0)
-
-            # Read sample rate from the model if available, otherwise fallback.
+            audio_np = normalize_audio_peaks(audio_np)
             sample_rate = getattr(self._model, "sample_rate", 24000)
-
             write_audio_atomically(dest_path, audio_np, samplerate=sample_rate)
 
         return str(dest_path)

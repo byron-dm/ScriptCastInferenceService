@@ -10,10 +10,14 @@ import torch
 
 from app.config import settings
 from app.engines.base import AudioCueProducer, BaseInferenceEngine
-from app.utils.io_utils import prepare_output_path, write_audio_atomically
+from app.utils.io_utils import (
+    normalize_audio_peaks,
+    prepare_output_path,
+    write_audio_atomically,
+)
 from app.utils.seeding import isolated_seed
+from app.utils.torch_utils import flush_vram
 
-# Samplers supported by stable-audio-tools (not the ComfyUI ones).
 SUPPORTED_SAMPLERS = frozenset(
     {"pingpong", "euler", "heun", "dpmpp-2m-sde", "dpmpp-3m-sde", "rk4"}
 )
@@ -28,7 +32,6 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
         self._model_config: dict | None = None
         self._device: str = settings.DEVICE
         # `_lock` protects load/unload; `_infer_lock` serializes generation.
-        # The diffusion model is not safe for concurrent forward passes.
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
 
@@ -56,8 +59,7 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
         with self._lock:
             self._model = None
             self._model_config = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            flush_vram()
 
     def generate_cue(
         self,
@@ -69,7 +71,6 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
         sampler_type: str = "pingpong",
         seed: int | None = None,
     ) -> str:
-        # 1) Validate before spending VRAM.
         if not prompt or not prompt.strip():
             raise ValueError("prompt cannot be empty")
 
@@ -81,16 +82,13 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
 
         dest_path = prepare_output_path(output_file_path)
 
-        # Serialize generation: the model is not thread-safe.
         with self._infer_lock:
-            # 2) Load model if needed.
             if not self.is_loaded:
                 self.load_model()
 
             if self._model is None or self._model_config is None:
                 raise RuntimeError("Model not loaded after load_model()")
 
-            # 3) Validate duration against the model's maximum.
             sample_rate = self._model_config["sample_rate"]
             max_sample_size = self._model_config["sample_size"]
             max_seconds = max_sample_size / sample_rate
@@ -107,7 +105,6 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
             requested_samples = int(duration_seconds * sample_rate)
             sample_size = min(requested_samples, max_sample_size)
 
-            # 4) Generate.
             conditioning = [{
                 "prompt": prompt,
                 "seconds_start": 0,
@@ -117,7 +114,6 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
             if seed is None:
                 seed = int(np.random.randint(0, 2147483647))
 
-            # Apply seed isolated from the global RNG state.
             with isolated_seed(seed, device=self._device):
                 output = generate_diffusion_cond_inpaint(
                     model=self._model,
@@ -132,21 +128,12 @@ class StableAudioEngine(BaseInferenceEngine, AudioCueProducer):
 
             output = rearrange(output, "b d n -> d (b n)")
             output = output[:, :requested_samples]
+            audio_np = normalize_audio_peaks(output.to(torch.float32).cpu().numpy().T)
 
-            output = output.to(torch.float32)
-            max_val = torch.max(torch.abs(output))
-            if max_val > 0:
-                output = output.div(max_val)
-            output = output.clamp(-1.0, 1.0)
-
-            audio_np: np.ndarray = output.cpu().numpy().T
-
-            # 5) Write atomically.
             write_audio_atomically(
                 dest_path=dest_path,
                 data=audio_np,
                 samplerate=sample_rate,
             )
 
-        # 6) Return exactly the path the client requested.
         return str(dest_path)
