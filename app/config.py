@@ -46,7 +46,7 @@ def _resolve_models_dir(raw_cache_dir: str) -> Path:
     """Resolve and validate the models cache directory.
 
     On Windows, ``Path.mkdir(parents=True)`` cannot create a drive root
-    (e.g. ``E:\\``); if the drive is not mounted, ``mkdir`` fails with a
+    (e.g. ``E:\\\\``); if the drive is not mounted, ``mkdir`` fails with a
     cryptic ``FileNotFoundError``. We validate the path here and raise a
     clear ``RuntimeError`` instead.
     """
@@ -108,6 +108,17 @@ class Settings:
         self.FLUX3_UNET_FILENAME: str = "flux3-image-klein-int8-convrot.safetensors"
         self.FLUX3_TEXT_ENCODER_FILENAME: str = "qwen3vl_4b_int8_convrot.safetensors"
         self.FLUX3_VAE_FILENAME: str = "flux2-vae.safetensors"
+
+        # --- Flux 3 Klein performance options (edit here) ---
+        # VRAM policy for the transformer: "auto" (resident if it fits, otherwise
+        # block streaming), "resident" (always keep it on the GPU) or "stream".
+        self.FLUX3_OFFLOAD_MODE: str = "auto"
+        # True: real INT8 tensor-core matmul in the transformer (W8A8, per-token
+        # activation scale), much faster than bf16 on RTX 30 series. It quantizes
+        # activations, so results can differ slightly; set False to compare.
+        self.FLUX3_INT8_MATMUL: bool = True
+        # Dtype of the FLUX.2 VAE on the GPU: "fp16" (like ComfyUI), "bf16" or "fp32".
+        self.FLUX3_VAE_DTYPE: str = "fp16"
 
         # --- Qwen Image 2.1 Turbo ---
         self.QWEN_IMAGE_MODEL_DIR: Path = self.MODELS_DIR / "qwen-image-2.1-turbo"

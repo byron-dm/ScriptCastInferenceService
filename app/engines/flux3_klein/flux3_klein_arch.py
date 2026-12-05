@@ -1,4 +1,6 @@
-﻿import logging
+﻿from collections import OrderedDict
+from collections.abc import Callable, Iterable
+import logging
 import math
 import time
 from typing import Any
@@ -10,9 +12,45 @@ import torch
 import torch.nn as nn
 from torch.nn import functional
 
-from app.utils.torch_utils import RMSNorm, flush_vram, timestep_embedding
+from app.config import settings
+from app.utils.convrot_quant import int8_matmul_enabled
+from app.utils.torch_utils import (
+    OffloadedWeights,
+    RMSNorm,
+    flush_vram,
+    free_vram_bytes,
+    timestep_embedding,
+)
 
 logger = logging.getLogger(__name__)
+
+MIB = 1024 ** 2
+GIB = 1024 ** 3
+PROMPT_CACHE_SIZE = 16
+# Empirical upper bound of fp32 VAE encode/decode activation memory per output pixel.
+VAE_BYTES_PER_PIXEL = 2048
+
+
+def _offload_mode() -> str:
+    """settings.FLUX3_OFFLOAD_MODE: auto (default) | resident | stream."""
+    mode = str(settings.FLUX3_OFFLOAD_MODE).strip().lower()
+    return mode if mode in {"auto", "resident", "stream"} else "auto"
+
+
+def _activation_margin(n_tokens: int) -> int:
+    per_token = (300 if int8_matmul_enabled() else 220) * 1024
+    return 256 * MIB + n_tokens * per_token
+
+
+def _ensure_room(needed: int, evictors: Iterable[Callable[[], None]]) -> bool:
+    """Evict (for free, weights are kept on CPU) until `needed` bytes of VRAM are available."""
+    if free_vram_bytes() >= needed:
+        return True
+    for evict in evictors:
+        evict()
+        if free_vram_bytes() >= needed:
+            return True
+    return False
 
 
 def rope_1d(pos: torch.Tensor, dim: int, theta: float) -> torch.Tensor:
@@ -248,16 +286,95 @@ class Flux3KleinTransformer(nn.Module):
             {"image": LastLayer(hidden_size, 1, self.in_channels, bias=False)}
         )
 
-    def move_small_heads_to(self, device: str) -> None:
-        self.emb_in.to(device)
-        self.txt_in.to(device)
-        self.time_in.to(device)
-        if hasattr(self, "ref_time_in"):
-            self.ref_time_in.to(device)
-        self.early_stream_modulations.to(device)
-        self.single_stream_modulations.to(device)
-        self.final_layer.to(device)
+        # Offload state (see setup_offload).
+        self.stream_blocks: bool = False
+        self._heads_offload: OffloadedWeights | None = None
+        self._block_offloads: dict[int, OffloadedWeights] = {}
 
+    # ------------------------------------------------------------------
+    # Offload management
+    # ------------------------------------------------------------------
+    def _all_blocks(self) -> list[nn.Module]:
+        blocks: list[nn.Module] = []
+        for group in (
+            self.content_mode_blocks["image"],
+            self.content_mode_blocks["image_cond"],
+            self.txt_mode_blocks,
+            self.single_blocks,
+        ):
+            blocks.extend(group)
+        return blocks
+
+    def setup_offload(self) -> None:
+        """Create CPU master copies. Call once after loading, while all weights are on CPU."""
+        head_modules: list[nn.Module] = [
+            self.emb_in,
+            self.txt_in,
+            self.time_in,
+            self.early_stream_modulations,
+            self.single_stream_modulations,
+            self.final_layer,
+        ]
+        if hasattr(self, "ref_time_in"):
+            head_modules.append(self.ref_time_in)
+        self._heads_offload = OffloadedWeights(*head_modules)
+        self._block_offloads = {id(b): OffloadedWeights(b) for b in self._all_blocks()}
+        self.stream_blocks = False
+
+    @property
+    def offload_ready(self) -> bool:
+        return self._heads_offload is not None
+
+    def bytes_off_gpu(self) -> int:
+        assert self._heads_offload is not None
+        total = 0 if self._heads_offload.on_gpu else self._heads_offload.nbytes
+        for swap in self._block_offloads.values():
+            if not swap.on_gpu:
+                total += swap.nbytes
+        return total
+
+    def make_resident(self, device: str | torch.device) -> None:
+        """Upload the whole model once (one transfer per image instead of one per step)."""
+        assert self._heads_offload is not None
+        self._heads_offload.to_gpu(device)
+        for swap in self._block_offloads.values():
+            swap.to_gpu(device)
+        self.stream_blocks = False
+
+    def prepare_streaming(self, device: str | torch.device) -> None:
+        """Low-VRAM fallback: only the small heads stay on GPU, blocks are uploaded on demand."""
+        assert self._heads_offload is not None
+        self.evict()
+        self._heads_offload.to_gpu(device)
+        self.stream_blocks = True
+
+    def evict(self) -> None:
+        """Free all GPU copies instantly (weights remain on CPU, nothing is copied back)."""
+        if self._heads_offload is None:
+            return
+        self._heads_offload.to_cpu()
+        for swap in self._block_offloads.values():
+            swap.to_cpu()
+        flush_vram()
+
+    def _run_block(
+        self, block: nn.Module, device: torch.device, *args: Any
+    ) -> torch.Tensor:
+        swap = self._block_offloads.get(id(block))
+        streaming = self.stream_blocks and swap is not None and device.type == "cuda"
+        if streaming:
+            assert swap is not None
+            swap.to_gpu(device)
+        try:
+            return block(*args)
+        finally:
+            if streaming:
+                assert swap is not None
+                swap.to_cpu()
+
+    # ------------------------------------------------------------------
+    # Token ids / rope
+    # ------------------------------------------------------------------
     def image_ids(
         self, h: int, w: int, index: float, device: torch.device
     ) -> torch.Tensor:
@@ -293,6 +410,9 @@ class Flux3KleinTransformer(nn.Module):
     def rope(self, ids: torch.Tensor) -> torch.Tensor:
         return self.pe_embedder(ids.unsqueeze(0))
 
+    # ------------------------------------------------------------------
+    # Forward
+    # ------------------------------------------------------------------
     def preprocess_conds(
         self,
         context: torch.Tensor,
@@ -300,7 +420,6 @@ class Flux3KleinTransformer(nn.Module):
         vec_target: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         device = context.device
-        stream_blocks = device.type == "cuda"
 
         vec = self.time_in(timestep_embedding(context.new_zeros(1), 256))
         if vec_target is not None:
@@ -333,13 +452,9 @@ class Flux3KleinTransformer(nn.Module):
             pe = self.rope(ids)
             for block in blocks:
                 assert isinstance(block, Flux3Block)
-                if stream_blocks:
-                    block.to(device)
-                try:
-                    tokens = block(tokens, [(0, tokens.shape[1], mod)], pe)
-                finally:
-                    if stream_blocks:
-                        block.to("cpu")
+                tokens = self._run_block(
+                    block, device, tokens, [(0, tokens.shape[1], mod)], pe
+                )
             if mode == "txt":
                 txt = tokens
             else:
@@ -354,10 +469,10 @@ class Flux3KleinTransformer(nn.Module):
         context: torch.Tensor,
         ref_latents: list[torch.Tensor] | None = None,
         next_timestep: torch.Tensor | None = None,
+        cond_cache: dict[Any, Any] | None = None,
     ) -> torch.Tensor:
         b, _, h, w = x.shape
         dtype, device = x.dtype, x.device
-        stream_blocks = device.type == "cuda"
 
         # Compute timestep embeddings in float32 before casting to model dtype.
         vec_target: torch.Tensor | None = None
@@ -365,11 +480,20 @@ class Flux3KleinTransformer(nn.Module):
             target = next_timestep.reshape(1).to(device=device, dtype=torch.float32)
             vec_target = self.ref_time_in(timestep_embedding(target, 256).to(dtype))
 
-        txt_states, ref_states = self.preprocess_conds(
-            context=context,
-            ref_latents=ref_latents,
-            vec_target=vec_target,
-        )
+        # Text/reference streams do not depend on the step unless flow_map is active.
+        use_cache = cond_cache is not None and not self.flow_map
+        cond_key = ("cond", id(context))
+        if use_cache and cond_key in cond_cache:  # type: ignore[operator]
+            txt_states, ref_states = cond_cache[cond_key]  # type: ignore[index]
+        else:
+            txt_states, ref_states = self.preprocess_conds(
+                context=context,
+                ref_latents=ref_latents,
+                vec_target=vec_target,
+            )
+            if use_cache:
+                cond_cache[cond_key] = (txt_states, ref_states)  # type: ignore[index]
+
         ref_shapes = (
             [(ref.shape[-2], ref.shape[-1]) for ref in ref_latents]
             if ref_latents
@@ -389,17 +513,27 @@ class Flux3KleinTransformer(nn.Module):
         early = self.early_stream_modulations["image"](vec_img)
 
         img = self.emb_in["image"](x.flatten(2).transpose(1, 2))
-        parts: list[tuple[torch.Tensor, str, torch.Tensor]] = [
-            (img, "image", self.image_ids(h, w, 0, device))
-        ]
-        if ref_states is not None and ref_shapes is not None:
-            parts.append((ref_states, "image_cond", self.ref_ids(ref_shapes, device)))
-        parts.append((txt_states, "txt", self.text_ids(txt_states.shape[1], device)))
+        token_parts: list[tuple[torch.Tensor, str]] = [(img, "image")]
+        has_refs = ref_states is not None and ref_shapes is not None
+        if has_refs:
+            assert ref_states is not None
+            token_parts.append((ref_states, "image_cond"))
+        token_parts.append((txt_states, "txt"))
 
-        pe = self.rope(torch.cat([ids for _, _, ids in parts], dim=0))
+        pe_key = ("pe", h, w, txt_states.shape[1], tuple(ref_shapes) if has_refs and ref_shapes else ())
+        pe: torch.Tensor | None = cond_cache.get(pe_key) if cond_cache is not None else None
+        if pe is None:
+            ids_list = [self.image_ids(h, w, 0, device)]
+            if has_refs and ref_shapes is not None:
+                ids_list.append(self.ref_ids(ref_shapes, device))
+            ids_list.append(self.text_ids(txt_states.shape[1], device))
+            pe = self.rope(torch.cat(ids_list, dim=0))
+            if cond_cache is not None:
+                cond_cache[pe_key] = pe
+
         spans: list[tuple[int, int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = []
         start = 0
-        for tokens, mode, _ in parts:
+        for tokens, mode in token_parts:
             mod = self.single_stream_modulations[mode](
                 vec_img if mode == "image" else vec_zero
             )
@@ -410,26 +544,14 @@ class Flux3KleinTransformer(nn.Module):
         assert isinstance(img_blocks, nn.ModuleList)
         for block in img_blocks:
             assert isinstance(block, Flux3Block)
-            if stream_blocks:
-                block.to(device)
-            try:
-                img = block(img, [(0, h * w, early)], pe[:, : h * w])
-            finally:
-                if stream_blocks:
-                    block.to("cpu")
+            img = self._run_block(block, device, img, [(0, h * w, early)], pe[:, : h * w])
 
-        seq = torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1)
-        del img, parts
+        seq = torch.cat([img] + [tokens for tokens, _ in token_parts[1:]], dim=1)
+        del img, token_parts
 
         for block in self.single_blocks:
             assert isinstance(block, Flux3Block)
-            if stream_blocks:
-                block.to(device)
-            try:
-                seq = block(seq, spans, pe)
-            finally:
-                if stream_blocks:
-                    block.to("cpu")
+            seq = self._run_block(block, device, seq, spans, pe)
 
         out = self.final_layer["image"](seq[:, : h * w], vec_img)
         return out.transpose(1, 2).reshape(b, self.in_channels, h, w)
@@ -486,6 +608,11 @@ def get_flux3_schedule(num_steps: int, shift: float = 1.15) -> list[float]:
     return shifted.tolist()
 
 
+def _vae_dtype(vae: Any) -> torch.dtype:
+    param = next(vae.parameters(), None)
+    return param.dtype if param is not None else torch.float32
+
+
 def _vae_bn_stats(vae: Any, device: str) -> tuple[torch.Tensor, torch.Tensor] | None:
     bn = getattr(vae, "bn", None)
     if bn is None:
@@ -508,7 +635,7 @@ def encode_reference_latent(
         torch.from_numpy(np.array(resized, dtype="float32"))
         .permute(2, 0, 1)
         .unsqueeze(0)
-        .to(device=device, dtype=torch.float32)
+        .to(device=device, dtype=_vae_dtype(vae))
         / 127.5
         - 1.0
     )
@@ -532,10 +659,15 @@ def decode_latents_to_image(vae: Any, latents: torch.Tensor, device: str) -> Ima
         z = z * std + mean
     if z.shape[1] == 128 and hasattr(vae, "post_quant_conv"):
         z = rearrange(z, "b (c ph pw) h w -> b c (h ph) (w pw)", ph=2, pw=2)
-    decoded = vae.decode(z)
+    decoded = vae.decode(z.to(_vae_dtype(vae)))
     if hasattr(decoded, "sample"):
         decoded = decoded.sample
-    decoded = ((decoded.clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8)
+    if not bool(torch.isfinite(decoded).all()):
+        logger.warning(
+            "VAE produced non-finite values (the image may be black). "
+            "Set FLUX3_VAE_DTYPE = \"fp32\" in app/config.py and restart the service."
+        )
+    decoded = ((decoded.float().clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8)
     return Image.fromarray(decoded[0].permute(1, 2, 0).cpu().numpy())
 
 
@@ -548,6 +680,7 @@ def _predict_velocity(
     ref_latents: list[torch.Tensor] | None,
     dtype: torch.dtype,
     device: str,
+    cond_cache: dict[Any, Any] | None = None,
 ) -> torch.Tensor:
     return transformer(
         x=latents.to(dtype),
@@ -555,6 +688,7 @@ def _predict_velocity(
         context=context,
         ref_latents=ref_latents,
         next_timestep=torch.full((1,), t_next, device=device, dtype=torch.float32),
+        cond_cache=cond_cache,
     ).float()
 
 
@@ -571,81 +705,175 @@ def sample_flux3_klein(
     ref_images: list[Image.Image],
     seed: int,
     device: str,
+    text_offload: OffloadedWeights | None = None,
+    vae_offload: OffloadedWeights | None = None,
+    prompt_cache: "OrderedDict[str, torch.Tensor] | None" = None,
 ) -> Image.Image:
-    """Run 4-stage FLUX 3 Klein inference (text encode, ref encode, Euler denoising, VAE decode)."""
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    """Run 4-stage FLUX 3 Klein inference (text encode, ref encode, Euler denoising, VAE decode).
 
-    # 1) Text conditioning
+    VRAM policy: weights always live on CPU (master copy). A model is uploaded to the
+    GPU only when needed and evicted (for free) only when something else needs the room.
+    """
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    cuda = str(device).startswith("cuda")
+    if cuda and (text_offload is None or vae_offload is None or not transformer.offload_ready):
+        raise RuntimeError("Offload managers are not configured for CUDA inference.")
+
+    n_img_tokens = (height // 16) * (width // 16)
+    n_tokens = n_img_tokens * (1 + len(ref_images)) + 512
+    margin = _activation_margin(n_tokens)
+    vae_need = (vae_offload.nbytes if vae_offload is not None else 0) + (
+        width * height * VAE_BYTES_PER_PIXEL * _vae_dtype(vae).itemsize // 4
+    )
+
+    def evict_text() -> None:
+        if text_offload is not None:
+            text_offload.to_cpu()
+
+    def evict_vae() -> None:
+        if vae_offload is not None:
+            vae_offload.to_cpu()
+
+    # 1) Text conditioning (cached per prompt, like ComfyUI)
     t0 = time.perf_counter()
     logger.info("FLUX 3 Klein [1/4]: encoding prompt...")
-    text_encoder.to(device)
-    try:
-        context = encode_qwen3vl_prompt(text_encoder, tokenizer, prompt, device, dtype)
-        neg_context = (
-            encode_qwen3vl_prompt(text_encoder, tokenizer, "", device, dtype)
-            if cfg_scale > 1.0
-            else None
-        )
-    finally:
-        text_encoder.to("cpu")
-        flush_vram()
-    logger.info("FLUX 3 Klein [1/4]: prompt encoded in %.2fs", time.perf_counter() - t0)
 
-    # Latents remain in float32 during Euler integration and are cast per transformer step.
-    generator = torch.Generator(device=device).manual_seed(seed)
-    latents = torch.randn(
-        (1, 128, height // 16, width // 16),
-        generator=generator,
-        device=device,
-        dtype=torch.float32,
-    )
+    def encode_prompt(text: str) -> torch.Tensor:
+        if prompt_cache is not None and text in prompt_cache:
+            prompt_cache.move_to_end(text)
+            return prompt_cache[text].to(device)
+        if cuda:
+            assert text_offload is not None
+            t_up = time.perf_counter()
+            _ensure_room(text_offload.nbytes + GIB, [transformer.evict, evict_vae])
+            text_offload.to_gpu(device)
+            torch.cuda.synchronize()
+            logger.info("FLUX 3 Klein [1/4]: text encoder on GPU in %.2fs", time.perf_counter() - t_up)
+        t_enc = time.perf_counter()
+        ctx = encode_qwen3vl_prompt(text_encoder, tokenizer, text, device, dtype)
+        if cuda:
+            torch.cuda.synchronize()
+        logger.info("FLUX 3 Klein [1/4]: encoder forward %.2fs", time.perf_counter() - t_enc)
+        if prompt_cache is not None:
+            prompt_cache[text] = ctx.detach().cpu()
+            while len(prompt_cache) > PROMPT_CACHE_SIZE:
+                prompt_cache.popitem(last=False)
+        return ctx
+
+    context = encode_prompt(prompt)
+    neg_context = encode_prompt("") if cfg_scale > 1.0 else None
+    logger.info("FLUX 3 Klein [1/4]: prompt ready in %.2fs", time.perf_counter() - t0)
 
     # 2) Reference images
     ref_latents: list[torch.Tensor] | None = None
     if ref_images:
         logger.info("FLUX 3 Klein [2/4]: encoding %d reference images...", len(ref_images))
-        vae.to(device=device, dtype=torch.float32)
-        try:
-            ref_latents = [
-                encode_reference_latent(vae, img, width, height, device, dtype)
-                for img in ref_images
-            ]
-        finally:
-            vae.to("cpu")
-            flush_vram()
+        if cuda:
+            assert vae_offload is not None
+            _ensure_room(vae_need, [evict_text, transformer.evict])
+            vae_offload.to_gpu(device)
+        ref_latents = [
+            encode_reference_latent(vae, img, width, height, device, dtype)
+            for img in ref_images
+        ]
 
     # 3) Euler denoising
     sigmas = get_flux3_schedule(steps)
-    logger.info("FLUX 3 Klein [3/4]: running %d denoising steps...", steps)
-    transformer.move_small_heads_to(device)
-    t_loop = time.perf_counter()
-    try:
+    cond_cache: dict[Any, Any] = {}
+
+    t_prep = time.perf_counter()
+    if cuda:
+        mode = _offload_mode()
+        missing = transformer.bytes_off_gpu()
+        fits = mode == "resident"
+        if mode == "auto":
+            fits = _ensure_room(missing + margin, [evict_text, evict_vae])
+        if fits:
+            try:
+                transformer.make_resident(device)
+            except torch.cuda.OutOfMemoryError:
+                logger.warning("OOM while uploading transformer; switching to streaming mode.")
+                transformer.prepare_streaming(device)
+        else:
+            evict_text()
+            evict_vae()
+            flush_vram()
+            transformer.prepare_streaming(device)
+        logger.info(
+            "FLUX 3 Klein [3/4]: %s mode (needed=%.2f GiB, margin=%.2f GiB, free=%.2f GiB)",
+            "streaming" if transformer.stream_blocks else "resident",
+            missing / GIB,
+            margin / GIB,
+            free_vram_bytes() / GIB,
+        )
+        torch.cuda.synchronize()
+        logger.info("FLUX 3 Klein [3/4]: transformer ready in %.2fs", time.perf_counter() - t_prep)
+
+    def denoise() -> torch.Tensor:
+        generator = torch.Generator(device=device).manual_seed(seed)
+        latents = torch.randn(
+            (1, 128, height // 16, width // 16),
+            generator=generator,
+            device=device,
+            dtype=torch.float32,
+        )
         for i in range(steps):
             t_curr, t_next = sigmas[i], sigmas[i + 1]
             pred = _predict_velocity(
-                transformer, latents, t_curr, t_next, context, ref_latents, dtype, device
+                transformer, latents, t_curr, t_next, context, ref_latents, dtype, device, cond_cache
             )
             if neg_context is not None:
                 unconditional = _predict_velocity(
-                    transformer, latents, t_curr, t_next, neg_context, ref_latents, dtype, device
+                    transformer, latents, t_curr, t_next, neg_context, ref_latents, dtype, device, cond_cache
                 )
                 pred = unconditional + cfg_scale * (pred - unconditional)
             latents = latents + (t_next - t_curr) * pred
             logger.info("FLUX 3 Klein step %d/%d", i + 1, steps)
-        if str(device).startswith("cuda"):
+        if cuda:
             torch.cuda.synchronize()
-    finally:
-        transformer.to("cpu")
+        return latents
+
+    t_loop = time.perf_counter()
+    logger.info("FLUX 3 Klein [3/4]: running %d denoising steps...", steps)
+    oom = False
+    latents: torch.Tensor | None = None
+    try:
+        latents = denoise()
+    except torch.cuda.OutOfMemoryError:
+        if not cuda or transformer.stream_blocks:
+            raise
+        oom = True
+    if oom:
+        logger.warning("OOM during denoising in resident mode; retrying in streaming mode.")
+        cond_cache.clear()
         flush_vram()
+        transformer.prepare_streaming(device)
+        latents = denoise()
+    assert latents is not None
     logger.info("FLUX 3 Klein [3/4]: denoising finished in %.2fs", time.perf_counter() - t_loop)
 
     # 4) VAE decode
     logger.info("FLUX 3 Klein [4/4]: decoding latent with VAE...")
-    vae.to(device=device, dtype=torch.float32)
-    try:
-        image = decode_latents_to_image(vae, latents, device)
-    finally:
-        vae.to("cpu")
-        flush_vram()
+    cond_cache.clear()
+    t_dec = time.perf_counter()
+    if cuda:
+        assert vae_offload is not None
+        _ensure_room(vae_need, [evict_text, transformer.evict])
+        vae_offload.to_gpu(device)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        logger.info(
+            "FLUX 3 Klein [4/4]: VAE ready in %.2fs (dtype=%s, free=%.2f GiB, estimated need=%.2f GiB)",
+            time.perf_counter() - t_dec, _vae_dtype(vae), free_vram_bytes() / GIB, vae_need / GIB,
+        )
+    t_dec = time.perf_counter()
+    image = decode_latents_to_image(vae, latents, device)
+    if cuda:
+        torch.cuda.synchronize()
+        logger.info(
+            "FLUX 3 Klein [4/4]: decode %.2fs (peak allocated %.2f GiB)",
+            time.perf_counter() - t_dec, torch.cuda.max_memory_allocated() / GIB,
+        )
+    flush_vram()
 
     return image

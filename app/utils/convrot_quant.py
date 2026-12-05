@@ -8,9 +8,19 @@ import torch
 import torch.nn as nn
 from torch.nn import functional
 
+from app.config import settings
+
 logger = logging.getLogger(__name__)
 
 _HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+
+# Real INT8 tensor-core matmul (W8A8, per-token activation scale), similar in spirit
+# to ComfyUI's int8 kernels. Controlled by settings.FLUX3_INT8_MATMUL (app/config.py).
+_int8_mm_ok = True
+
+
+def int8_matmul_enabled() -> bool:
+    return bool(settings.FLUX3_INT8_MATMUL) and _int8_mm_ok and hasattr(torch, "_int_mm")
 
 
 def _hadamard_matrix(
@@ -76,6 +86,7 @@ class ConvRotInt8Linear(_Int8QuantModuleBase):
     """INT8 tensorwise/rowwise linear layer with ConvRot activation rotation."""
 
     bias: torch.Tensor | None
+    use_int8_mm: bool = False
 
     def __init__(
         self,
@@ -107,14 +118,59 @@ class ConvRotInt8Linear(_Int8QuantModuleBase):
         else:
             self.bias = None
 
+    def _forward_int8(self, x: torch.Tensor, orig_dtype: torch.dtype) -> torch.Tensor | None:
+        """W8A8 path using torch._int_mm. Returns None when it cannot be used."""
+        global _int8_mm_ok
+        lead = x.shape[:-1]
+        x2 = x.reshape(-1, x.shape[-1])
+        if x2.shape[0] <= 16 or x2.shape[-1] % 8 != 0 or self.out_features % 8 != 0:
+            return None
+        try:
+            x32 = x2.to(torch.float32, copy=True)
+            sx = x32.abs().amax(dim=-1, keepdim=True).clamp_(min=1e-6).div_(127.0)
+            xq = x32.div_(sx).round_().clamp_(-127, 127).to(torch.int8)
+            del x32
+            acc = torch._int_mm(xq, self.weight.t())
+        except (RuntimeError, NotImplementedError) as exc:
+            logger.warning("torch._int_mm unavailable (%s); falling back to bf16 matmul.", exc)
+            _int8_mm_ok = False
+            return None
+
+        out = acc.to(torch.float32)
+        del acc
+        out.mul_(sx)
+        out.mul_(self.weight_scale.reshape(1, -1).to(device=out.device, dtype=torch.float32))
+        out = out.to(orig_dtype)
+        if self.bias is not None:
+            out = out + self.bias.to(orig_dtype)
+        return out.reshape(*lead, self.out_features)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         if self.convrot:
             x = apply_convrot(x, self.group_size)
 
         scale = self.weight_scale
-        if scale.ndim == 1 and scale.shape[0] == self.out_features:
-            scale = scale.unsqueeze(1)
+        per_channel = scale.numel() in (1, self.out_features)
+
+        if per_channel and self.use_int8_mm and x.is_cuda and int8_matmul_enabled():
+            out = self._forward_int8(x, orig_dtype)
+            if out is not None:
+                return out
+
+        if per_channel:
+            # Per-output-channel scale commutes with the matmul, so we avoid
+            # materializing a dequantized fp32 copy of the whole weight.
+            # int8 values are exactly representable in bf16/fp16.
+            out = functional.linear(x, self.weight.to(orig_dtype))
+            out = out.to(torch.float32).mul_(
+                scale.reshape(-1).to(device=out.device, dtype=torch.float32)
+            ).to(orig_dtype)
+            if self.bias is not None:
+                out = out + self.bias.to(orig_dtype)
+            return out
+
+        # Generic fallback (unexpected scale layout): original dequantization path.
         w_dequant = self.weight.to(torch.float32) * scale.to(torch.float32)
         bias = self.bias.to(orig_dtype) if self.bias is not None else None
         out = functional.linear(x, w_dequant.to(orig_dtype), bias)
@@ -157,6 +213,23 @@ class ConvRotInt8Embedding(_Int8QuantModuleBase):
         if self.convrot and self.group_size > 0:
             out = apply_convrot(out, self.group_size)
         return out.to(torch.bfloat16)
+
+
+def enable_int8_matmul(model: nn.Module) -> int:
+    """Turn on the W8A8 INT8 matmul path for every ConvRotInt8Linear of ``model``.
+
+    No-op unless settings.FLUX3_INT8_MATMUL is True. Returns the number of layers
+    switched.
+    """
+    if not int8_matmul_enabled():
+        return 0
+    count = 0
+    for module in model.modules():
+        if isinstance(module, ConvRotInt8Linear):
+            module.use_int8_mm = True
+            count += 1
+    logger.info("INT8 tensor-core matmul enabled on %d layers.", count)
+    return count
 
 
 def load_comfy_quant_checkpoint(

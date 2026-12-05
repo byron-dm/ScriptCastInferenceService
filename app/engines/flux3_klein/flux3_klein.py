@@ -1,4 +1,5 @@
-﻿import importlib
+﻿from collections import OrderedDict
+import importlib
 import logging
 from pathlib import Path
 import threading
@@ -14,7 +15,7 @@ from app.engines.flux3_klein.flux3_klein_arch import (
     Flux3KleinTransformer,
     sample_flux3_klein,
 )
-from app.utils.convrot_quant import load_comfy_quant_checkpoint
+from app.utils.convrot_quant import enable_int8_matmul, load_comfy_quant_checkpoint
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
     download_hf_artifacts,
@@ -24,7 +25,7 @@ from app.utils.io_utils import (
     write_image_atomically,
 )
 from app.utils.seeding import resolve_seed
-from app.utils.torch_utils import flush_vram
+from app.utils.torch_utils import OffloadedWeights, flush_vram
 from app.utils.upscale import maybe_upscale_image
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,11 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
         self._tokenizer: Any = None
         self._vae: Any = None
 
+        # CPU master copies + disposable GPU copies (see OffloadedWeights).
+        self._text_offload: OffloadedWeights | None = None
+        self._vae_offload: OffloadedWeights | None = None
+        self._prompt_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
+
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
 
@@ -242,20 +248,54 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                     missing,
                     unexpected,
                 )
-            vae.to(device="cpu", dtype=torch.float32)
+            vae_dtype = {
+                "fp16": torch.float16,
+                "bf16": torch.bfloat16,
+                "fp32": torch.float32,
+            }.get(str(settings.FLUX3_VAE_DTYPE).strip().lower(), torch.float16)
+            if self._device != "cuda":
+                vae_dtype = torch.float32
+            vae.to(device="cpu", dtype=vae_dtype)
+            if hasattr(vae, "bn"):
+                vae.bn.float()  # keep the latent normalization statistics in fp32
             vae.eval()
+            logger.info("FLUX 2 VAE dtype: %s", vae_dtype)
+
+            # 4) CPU master copies for cheap GPU upload/eviction (everything is on CPU here).
+            transformer.setup_offload()
+            enable_int8_matmul(transformer)  # no-op when settings.FLUX3_INT8_MATMUL is False
+            text_offload = OffloadedWeights(text_encoder)
+            vae_offload = OffloadedWeights(vae)
+            logger.info(
+                "Offload sizes: transformer=%.2f GiB, text_encoder=%.2f GiB, vae=%.2f GiB",
+                (transformer.bytes_off_gpu()) / 1024**3,
+                text_offload.nbytes / 1024**3,
+                vae_offload.nbytes / 1024**3,
+            )
 
             self._text_encoder = text_encoder
             self._tokenizer = tokenizer
             self._transformer = transformer
             self._vae = vae
+            self._text_offload = text_offload
+            self._vae_offload = vae_offload
 
     def unload_model(self) -> None:
-        with self._lock:
+        # Same lock order as generate_image (infer -> load) to avoid deadlocks.
+        with self._infer_lock, self._lock:
+            if self._transformer is not None:
+                self._transformer.evict()
+            if self._text_offload is not None:
+                self._text_offload.to_cpu()
+            if self._vae_offload is not None:
+                self._vae_offload.to_cpu()
             self._transformer = None
             self._text_encoder = None
             self._tokenizer = None
             self._vae = None
+            self._text_offload = None
+            self._vae_offload = None
+            self._prompt_cache.clear()
             flush_vram()
 
     def generate_image(
@@ -324,6 +364,9 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                     ref_images=ref_images,
                     seed=resolved_seed,
                     device=self._device,
+                    text_offload=self._text_offload,
+                    vae_offload=self._vae_offload,
+                    prompt_cache=self._prompt_cache,
                 )
 
             image = maybe_upscale_image(
