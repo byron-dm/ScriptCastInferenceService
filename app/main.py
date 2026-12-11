@@ -3,7 +3,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import settings
 from app.engines.base import (
@@ -63,7 +63,13 @@ def handle_internal_error(request: Request, exc: Exception) -> JSONResponse:
 # --- DTOs ---
 
 
-class _AudioOutputRequest(BaseModel):
+class _StrictRequestModel(BaseModel):
+    """Base request DTO rejecting unknown fields to catch typos early."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class _AudioOutputRequest(_StrictRequestModel):
     output_file_path: str = Field(
         ..., description="Target file path (.flac or .wav)"
     )
@@ -159,7 +165,7 @@ class RenderVoiceDesignRequest(_AudioOutputRequest):
     )
 
 
-class RenderImageRequest(BaseModel):
+class RenderImageRequest(_StrictRequestModel):
     engine_name: str = Field(
         default="flux3-klein",
         description="Image generation engine. Available engines are derived dynamically.",
