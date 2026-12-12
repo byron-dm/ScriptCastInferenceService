@@ -302,6 +302,7 @@ class Flux3KleinTransformer(nn.Module):
             self.txt_mode_blocks,
             self.single_blocks,
         ):
+            assert isinstance(group, nn.ModuleList)
             blocks.extend(group)
         return blocks
 
@@ -531,6 +532,8 @@ class Flux3KleinTransformer(nn.Module):
             if cond_cache is not None:
                 cond_cache[pe_key] = pe
 
+        assert pe is not None
+
         spans: list[tuple[int, int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = []
         start = 0
         for tokens, mode in token_parts:
@@ -609,8 +612,8 @@ def get_flux3_schedule(num_steps: int, shift: float = 1.15) -> list[float]:
 
 
 def _vae_dtype(vae: Any) -> torch.dtype:
-    param = next(vae.parameters(), None)
-    return param.dtype if param is not None else torch.float32
+    params = list(vae.parameters())
+    return params[0].dtype if params else torch.float32
 
 
 def _vae_bn_stats(vae: Any, device: str) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -622,15 +625,33 @@ def _vae_bn_stats(vae: Any, device: str) -> tuple[torch.Tensor, torch.Tensor] | 
     return mean, torch.sqrt(var + getattr(bn, "eps", 1e-4))
 
 
+def _fit_reference_dimensions(
+    orig_w: int,
+    orig_h: int,
+    target_area: int,
+    multiple: int = 16,
+    minimum: int = 256,
+) -> tuple[int, int]:
+    """Scale (orig_w, orig_h) to match target_area while preserving aspect ratio and alignment."""
+    scale = math.sqrt(target_area / float(orig_w * orig_h))
+    new_w = max(minimum, int(round((orig_w * scale) / multiple)) * multiple)
+    new_h = max(minimum, int(round((orig_h * scale) / multiple)) * multiple)
+    return new_w, new_h
+
+
 def encode_reference_latent(
     vae: Any,
     image: Image.Image,
-    width: int,
-    height: int,
+    target_area: int,
     device: str,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    resized = image.resize((width, height), Image.Resampling.LANCZOS)
+    ref_w, ref_h = _fit_reference_dimensions(image.width, image.height, target_area)
+    if (image.width, image.height) != (ref_w, ref_h):
+        resized = image.resize((ref_w, ref_h), Image.Resampling.LANCZOS)
+    else:
+        resized = image
+
     arr = (
         torch.from_numpy(np.array(resized, dtype="float32"))
         .permute(2, 0, 1)
@@ -772,8 +793,9 @@ def sample_flux3_klein(
             assert vae_offload is not None
             _ensure_room(vae_need, [evict_text, transformer.evict])
             vae_offload.to_gpu(device)
+        target_area = width * height
         ref_latents = [
-            encode_reference_latent(vae, img, width, height, device, dtype)
+            encode_reference_latent(vae, img, target_area, device, dtype)
             for img in ref_images
         ]
 
@@ -811,7 +833,7 @@ def sample_flux3_klein(
 
     def denoise() -> torch.Tensor:
         generator = torch.Generator(device=device).manual_seed(seed)
-        latents = torch.randn(
+        z = torch.randn(
             (1, 128, height // 16, width // 16),
             generator=generator,
             device=device,
@@ -820,18 +842,18 @@ def sample_flux3_klein(
         for i in range(steps):
             t_curr, t_next = sigmas[i], sigmas[i + 1]
             pred = _predict_velocity(
-                transformer, latents, t_curr, t_next, context, ref_latents, dtype, device, cond_cache
+                transformer, z, t_curr, t_next, context, ref_latents, dtype, device, cond_cache
             )
             if neg_context is not None:
                 unconditional = _predict_velocity(
-                    transformer, latents, t_curr, t_next, neg_context, ref_latents, dtype, device, cond_cache
+                    transformer, z, t_curr, t_next, neg_context, ref_latents, dtype, device, cond_cache
                 )
                 pred = unconditional + cfg_scale * (pred - unconditional)
-            latents = latents + (t_next - t_curr) * pred
+            z = z + (t_next - t_curr) * pred
             logger.info("FLUX 3 Klein step %d/%d", i + 1, steps)
         if cuda:
             torch.cuda.synchronize()
-        return latents
+        return z
 
     t_loop = time.perf_counter()
     logger.info("FLUX 3 Klein [3/4]: running %d denoising steps...", steps)
