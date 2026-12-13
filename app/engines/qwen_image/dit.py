@@ -1,6 +1,7 @@
 ﻿import logging
 from pathlib import Path
 import time
+from typing import Any
 
 from PIL import Image
 import torch
@@ -74,6 +75,52 @@ class _TimestepProjEmbeddings(nn.Module):
     def forward(self, timestep: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         emb = timestep_embedding(timestep.float(), 256).to(dtype=dtype)
         return self.linear_2(functional.silu(self.linear_1(emb)))
+
+
+class _PrefixKVCache:
+    """Host-RAM cache storing step-independent prefix K/V tensors across denoising steps."""
+
+    def __init__(self, num_blocks: int) -> None:
+        self._slots: dict[tuple[Any, ...], list[tuple[torch.Tensor, torch.Tensor] | None]] = {}
+        self._num_blocks = num_blocks
+        self._active_key: tuple[Any, ...] | None = None
+        self._is_hit: bool = False
+
+    def select(self, key: tuple[Any, ...]) -> bool:
+        self._active_key = key
+        entries = self._slots.get(key)
+        if entries is None:
+            empty_entries: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * self._num_blocks
+            self._slots[key] = empty_entries
+            self._is_hit = False
+        else:
+            self._is_hit = all(item is not None for item in entries)
+        return self._is_hit
+
+    @property
+    def is_hit(self) -> bool:
+        return self._is_hit
+
+    def put(self, block_idx: int, k_prefix: torch.Tensor, v_prefix: torch.Tensor) -> None:
+        assert self._active_key is not None
+        self._slots[self._active_key][block_idx] = (
+            k_prefix.detach().to("cpu"),
+            v_prefix.detach().to("cpu"),
+        )
+
+    def get(
+        self, block_idx: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self._active_key is not None
+        entry = self._slots[self._active_key][block_idx]
+        assert entry is not None
+        k_cpu, v_cpu = entry
+        return k_cpu.to(device=device, dtype=dtype), v_cpu.to(device=device, dtype=dtype)
+
+    def clear(self) -> None:
+        self._slots.clear()
+        self._active_key = None
+        self._is_hit = False
 
 
 class _QwenImage21TransformerBlock(nn.Module):
@@ -154,6 +201,8 @@ class _QwenImage21TransformerBlock(nn.Module):
         sin: torch.Tensor,
         segments: list[tuple[int, int, torch.Tensor | None]],
         prefix_len: int,
+        cached_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        store_prefix_kv: tuple[_PrefixKVCache, int] | None = None,
     ) -> torch.Tensor:
         scale1, gate1, scale2, gate2 = mod
         b, n, _ = x.shape
@@ -166,7 +215,19 @@ class _QwenImage21TransformerBlock(nn.Module):
         q = _apply_multimodal_rope(self.norm_q(q), cos, sin)
         k = _apply_multimodal_rope(self.norm_k(k), cos, sin)
 
-        attn = self._block_causal_attention(q, k, v, segments)
+        if store_prefix_kv is not None and prefix_len > 0:
+            kv_cache, block_idx = store_prefix_kv
+            kv_cache.put(block_idx, k[:, :, :prefix_len, :], v[:, :, :prefix_len, :])
+
+        if cached_kv is not None:
+            prefix_k, prefix_v = cached_kv
+            full_k = torch.cat([prefix_k, k], dim=2)
+            full_v = torch.cat([prefix_v, v], dim=2)
+            attn = functional.scaled_dot_product_attention(q, full_k, full_v)
+            del full_k, full_v
+        else:
+            attn = self._block_causal_attention(q, k, v, segments)
+
         attn = attn.transpose(1, 2).reshape(b, n, 4096)
         x = self._gated_residual(x, self.attn_out(attn), gate1, prefix_len)
 
@@ -194,6 +255,13 @@ class QwenImage21Transformer(nn.Module):
         self.norm_out = nn.LayerNorm(4096, elementwise_affine=False, eps=1e-6)
         self.norm_out_linear = nn.Linear(4096, 4096, bias=False)
         self.proj_out = GGUFLinear(4096, 64, has_bias=False)
+        self._prefix_cache: _PrefixKVCache | None = None
+
+    def enable_prefix_cache(self, enabled: bool) -> None:
+        """Enable or clear the step-level prefix K/V cache across denoising steps."""
+        if self._prefix_cache is not None:
+            self._prefix_cache.clear()
+        self._prefix_cache = _PrefixKVCache(num_blocks=len(self.blocks)) if enabled else None
 
     @classmethod
     def from_gguf(
@@ -359,6 +427,20 @@ class QwenImage21Transformer(nn.Module):
         hidden_states, cos, sin, segments = self._build_sequence_and_rope(x, txt_embeds, refs, slots)
         prefix_len = hidden_states.shape[1] - h * w
 
+        prefix_cache = self._prefix_cache
+        use_prefix_cache = prefix_cache is not None and prefix_len > 0
+        cache_hit = False
+        if use_prefix_cache:
+            assert prefix_cache is not None
+            ref_shapes = tuple((int(r.shape[-2]), int(r.shape[-1])) for r in refs)
+            cache_key = (id(txt_embeds), h, w, ref_shapes, tuple(slots))
+            cache_hit = prefix_cache.select(cache_key)
+            if cache_hit:
+                hidden_states = hidden_states[:, prefix_len:, :]
+                cos = cos[:, :, prefix_len:, :]
+                sin = sin[:, :, prefix_len:, :]
+                prefix_len = 0
+
         t = ((timestep * 1000.0).to(dtype=dtype) / 1000.0).to(dtype=dtype)
         time_emb = self.time_text_embed(torch.cat([t, t.new_zeros(1)]), dtype=dtype)
         scale1, gate1, scale2, gate2 = self.modulation(functional.silu(time_emb)).chunk(4, dim=-1)
@@ -369,12 +451,33 @@ class QwenImage21Transformer(nn.Module):
             self._split_rows(gate2.tanh()),
         )
 
-        for blk in self.blocks:
+        for idx, blk in enumerate(self.blocks):
             assert isinstance(blk, _QwenImage21TransformerBlock)
             if stream_blocks:
                 blk.to(device)
             try:
-                hidden_states = blk(hidden_states, mod, cos, sin, segments, prefix_len)
+                cached_kv = (
+                    prefix_cache.get(idx, device, dtype)
+                    if use_prefix_cache and cache_hit and prefix_cache is not None
+                    else None
+                )
+                store_kv = (
+                    (prefix_cache, idx)
+                    if use_prefix_cache and not cache_hit and prefix_cache is not None
+                    else None
+                )
+                hidden_states = blk(
+                    hidden_states,
+                    mod,
+                    cos,
+                    sin,
+                    segments,
+                    prefix_len,
+                    cached_kv=cached_kv,
+                    store_prefix_kv=store_kv,
+                )
+                if cached_kv is not None:
+                    del cached_kv
             finally:
                 if stream_blocks:
                     blk.to("cpu")
@@ -441,14 +544,14 @@ def sample_qwen_image_21(
         )
     logger.info("Qwen Image 2.1 [1/4]: conditioning encoded in %.2fs", time.perf_counter() - t0)
 
-    # 2) Reference Latent Encoding
+    # 2) Reference Latent Encoding (preserve exact client-supplied dimensions)
     ref_latents: list[torch.Tensor] | None = None
     if ref_images:
         logger.info("Qwen Image 2.1 [2/4]: encoding %d reference latents with VAE...", len(ref_images))
         vae.to(device=device, dtype=dtype)
         try:
             ref_latents = [
-                vae.encode_image(img, width, height, device, dtype, normalize=True)
+                vae.encode_image(img, img.width, img.height, device, dtype, normalize=True)
                 for img in ref_images
             ]
         finally:
@@ -466,6 +569,7 @@ def sample_qwen_image_21(
 
     sigmas = _get_qwen_flow_schedule(steps, shift=3.0)
     logger.info("Qwen Image 2.1 [3/4]: running %d denoising steps...", steps)
+    transformer.enable_prefix_cache(True)
     transformer.move_heads_to(device)
     t_loop = time.perf_counter()
     try:
@@ -497,6 +601,7 @@ def sample_qwen_image_21(
         if str(device).startswith("cuda"):
             torch.cuda.synchronize()
     finally:
+        transformer.enable_prefix_cache(False)
         transformer.to("cpu")
         flush_vram()
     logger.info("Qwen Image 2.1 [3/4]: denoising finished in %.2fs", time.perf_counter() - t_loop)

@@ -547,9 +547,11 @@ class QwenImageVAE(nn.Module):
         normalize=False returns raw latent (for VAE roundtrip checks).
         normalize=True returns normalized latent (for DiT conditioning).
         """
-        resized = image.convert("RGB").resize((target_width, target_height), Image.Resampling.LANCZOS)
+        rgb_image = image.convert("RGB")
+        if rgb_image.size != (target_width, target_height):
+            rgb_image = rgb_image.resize((target_width, target_height), Image.Resampling.LANCZOS)
         rgb = (
-            torch.from_numpy(np.array(resized, dtype=np.float32))
+            torch.from_numpy(np.array(rgb_image, dtype=np.float32))
             .permute(2, 0, 1)
             .unsqueeze(0)
             .to(device=device, dtype=dtype)

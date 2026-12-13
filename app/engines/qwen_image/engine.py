@@ -2,6 +2,7 @@
 from pathlib import Path
 import threading
 
+from PIL import Image
 import torch
 
 from app.config import settings
@@ -30,6 +31,8 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
     MAX_REFERENCE_IMAGES = 10
     DIMENSION_MINIMUM = 512
     DIMENSION_MULTIPLE = 16
+    REFERENCE_DIMENSION_MINIMUM = 32
+    REFERENCE_DIMENSION_MULTIPLE = 32
 
     def __init__(self, model_dir: str | None = None) -> None:
         self._model_dir = Path(model_dir) if model_dir else settings.QWEN_IMAGE_MODEL_DIR
@@ -50,6 +53,29 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             and self._text_encoder is not None
             and self._vae is not None
         )
+
+    @classmethod
+    def _validate_reference_images(cls, ref_images: list[Image.Image]) -> None:
+        for idx, img in enumerate(ref_images, start=1):
+            w, h = img.size
+            if (
+                w < cls.REFERENCE_DIMENSION_MINIMUM
+                or h < cls.REFERENCE_DIMENSION_MINIMUM
+                or w % cls.REFERENCE_DIMENSION_MULTIPLE != 0
+                or h % cls.REFERENCE_DIMENSION_MULTIPLE != 0
+            ):
+                logger.error(
+                    "Invalid reference image #%d dimensions %dx%d: must be at least %dpx and multiples of %d.",
+                    idx,
+                    w,
+                    h,
+                    cls.REFERENCE_DIMENSION_MINIMUM,
+                    cls.REFERENCE_DIMENSION_MULTIPLE,
+                )
+                raise ValueError(
+                    f"Reference image #{idx} dimensions ({w}x{h}) must be at least "
+                    f"{cls.REFERENCE_DIMENSION_MINIMUM}px and multiples of {cls.REFERENCE_DIMENSION_MULTIPLE}."
+                )
 
     def _ensure_artifacts(self) -> tuple[Path, Path, Path, Path]:
         unet_path, te_path, vision_proj_path, vae_path = download_hf_artifacts(
@@ -93,7 +119,7 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
             self._vae = vae
 
     def unload_model(self) -> None:
-        with self._lock:
+        with self._infer_lock, self._lock:
             self._transformer = None
             self._text_encoder = None
             self._vision_encoder = None
@@ -124,6 +150,7 @@ class QwenImageEngine(BaseInferenceEngine, ImageProducer):
         ref_images = load_reference_images(
             reference_image_paths, self.MAX_REFERENCE_IMAGES
         )
+        self._validate_reference_images(ref_images)
         dest_path = prepare_output_path(
             output_file_path,
             allowed_extensions=SUPPORTED_IMAGE_EXTENSIONS,
