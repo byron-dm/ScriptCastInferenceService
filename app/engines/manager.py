@@ -7,6 +7,7 @@ from app.engines.omnivoice import OmniVoiceEngine
 from app.engines.qwen_image import QwenImageEngine
 from app.engines.stable_audio import StableAudioEngine
 from app.engines.tangoflux import TangoFluxEngine
+from app.engines.upscaler import SpandrelUpscalerEngine
 
 T = TypeVar("T")
 
@@ -22,6 +23,7 @@ class EngineManager:
             "omnivoice": OmniVoiceEngine(),
             "flux3-klein": Flux3KleinEngine(),
             "qwen-image": QwenImageEngine(),
+            "spandrel": SpandrelUpscalerEngine(),
         }
 
     def _require_engine(self, engine_name: str) -> BaseInferenceEngine:

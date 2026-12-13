@@ -84,8 +84,20 @@ class ImageProducer(ABC):
         reference_image_paths: list[str] | None = None,
         seed: int | None = None,
         negative_prompt: str | None = None,
-        upscale: bool = False,
-        upscale_width: int | None = None,
-        upscale_height: int | None = None,
     ) -> str:
         """Generate or edit an image and save it atomically to output_file_path."""
+
+
+class ImageUpscaler(ABC):
+    """Contract for image super-resolution and upscaling engines."""
+
+    @abstractmethod
+    def upscale_image(
+        self,
+        input_file_path: str,
+        output_file_path: str,
+        width: int,
+        height: int,
+        model_filename: str | None = None,
+    ) -> str:
+        """Upscale input_file_path to width x height and write it atomically to output_file_path."""

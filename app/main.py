@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -9,6 +10,7 @@ from app.config import settings
 from app.engines.base import (
     AudioCueProducer,
     ImageProducer,
+    ImageUpscaler,
     VoiceDesignProducer,
     VoiceProducer,
 )
@@ -22,25 +24,25 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Multimodal Inference Service",
-    version="1.7.0",
+    version="1.8.0",
     description=(
         "Multi-engine synthesis microservice "
-        "(Audio, Voice Cloning, Voice Design, Image Generation)"
+        "(Audio, Voice Cloning, Voice Design, Image Generation, Image Upscaling)"
     ),
 )
 
 MAX_AUDIO_DURATION_SECONDS = 300.0
 
 
-def _validate_output_file_path(
-    raw_path: str, allowed_extensions: frozenset[str]
+def _validate_image_file_path(
+    raw_path: str, field_name: str, allowed_extensions: frozenset[str]
 ) -> str:
     path = Path(raw_path)
     if not path.is_absolute():
-        raise ValueError("output_file_path must be an absolute path")
+        raise ValueError(f"{field_name} must be an absolute path")
     if path.suffix.lower() not in allowed_extensions:
         raise ValueError(
-            f"output_file_path must end with {', '.join(sorted(allowed_extensions))}"
+            f"{field_name} must end with {', '.join(sorted(allowed_extensions))}"
         )
     return raw_path
 
@@ -48,9 +50,23 @@ def _validate_output_file_path(
 # --- Exception Handlers ---
 
 
+@app.exception_handler(RequestValidationError)
+def handle_request_validation_error(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    logger.error(
+        "Request validation error on %s %s: %s",
+        request.method,
+        request.url.path,
+        exc.errors(),
+    )
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+
+
 @app.exception_handler(ValueError)
 @app.exception_handler(TypeError)
-def handle_client_error(_request: Request, exc: Exception) -> JSONResponse:
+def handle_client_error(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("Client error on %s %s: %s", request.method, request.url.path, exc)
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
@@ -77,7 +93,9 @@ class _AudioOutputRequest(_StrictRequestModel):
     @field_validator("output_file_path")
     @classmethod
     def validate_output_path(cls, v: str) -> str:
-        return _validate_output_file_path(v, SUPPORTED_AUDIO_EXTENSIONS)
+        return _validate_image_file_path(
+            v, "output_file_path", SUPPORTED_AUDIO_EXTENSIONS
+        )
 
 
 class RenderAudioRequest(_AudioOutputRequest):
@@ -204,20 +222,50 @@ class RenderImageRequest(_StrictRequestModel):
     seed: int | None = Field(
         default=None, description="Seed; -1 or null = random"
     )
-    upscale: bool = Field(
-        default=False, description="Optional post-generation upscale flag"
-    )
-    upscale_width: int | None = Field(
-        default=None, description="Target width after upscale"
-    )
-    upscale_height: int | None = Field(
-        default=None, description="Target height after upscale"
-    )
 
     @field_validator("output_file_path")
     @classmethod
     def validate_output_path(cls, v: str) -> str:
-        return _validate_output_file_path(v, SUPPORTED_IMAGE_EXTENSIONS)
+        return _validate_image_file_path(
+            v, "output_file_path", SUPPORTED_IMAGE_EXTENSIONS
+        )
+
+
+class UpscaleImageRequest(_StrictRequestModel):
+    engine_name: str = Field(
+        default="spandrel",
+        description="Image upscaling engine.",
+    )
+    input_file_path: str = Field(
+        ..., description="Absolute path to the source image (.png, .jpg, .jpeg, or .webp)"
+    )
+    output_file_path: str = Field(
+        ..., description="Target image file path (.png, .jpg, .jpeg, or .webp)"
+    )
+    width: int = Field(
+        ..., ge=64, le=8192, description="Required target width in pixels"
+    )
+    height: int = Field(
+        ..., ge=64, le=8192, description="Required target height in pixels"
+    )
+    model_filename: str | None = Field(
+        default=None,
+        description="Optional upscaler checkpoint filename inside models/upscalers",
+    )
+
+    @field_validator("input_file_path")
+    @classmethod
+    def validate_input_path(cls, v: str) -> str:
+        return _validate_image_file_path(
+            v, "input_file_path", SUPPORTED_IMAGE_EXTENSIONS
+        )
+
+    @field_validator("output_file_path")
+    @classmethod
+    def validate_output_path(cls, v: str) -> str:
+        return _validate_image_file_path(
+            v, "output_file_path", SUPPORTED_IMAGE_EXTENSIONS
+        )
 
 
 class RenderResponse(BaseModel):
@@ -316,8 +364,20 @@ def render_image(request: RenderImageRequest) -> RenderResponse:
         reference_image_paths=request.reference_image_paths,
         seed=request.seed,
         negative_prompt=request.negative_prompt,
-        upscale=request.upscale,
-        upscale_width=request.upscale_width,
-        upscale_height=request.upscale_height,
+    )
+    return RenderResponse(status="success", file_path=saved_path)
+
+
+@app.post("/upscale_image", response_model=RenderResponse)
+def upscale_image(request: UpscaleImageRequest) -> RenderResponse:
+    engine = engine_manager.get_engine_by_type(
+        request.engine_name, ImageUpscaler
+    )
+    saved_path = engine.upscale_image(
+        input_file_path=request.input_file_path,
+        output_file_path=request.output_file_path,
+        width=request.width,
+        height=request.height,
+        model_filename=request.model_filename,
     )
     return RenderResponse(status="success", file_path=saved_path)

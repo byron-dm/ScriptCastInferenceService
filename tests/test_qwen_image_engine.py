@@ -1,7 +1,7 @@
 ﻿from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from gguf import GGMLQuantizationType
 from PIL import Image
@@ -75,20 +75,16 @@ class TestQwenImageEngine(unittest.TestCase):
             engine._vision_encoder = MagicMock()
             engine._vae = mock_vae
 
-            with patch(
-                "app.engines.qwen_image.engine.maybe_upscale_image",
-                side_effect=lambda image, **_: image,
-            ):
-                saved = engine.generate_image(
-                    prompt="a quiet studio",
-                    output_file_path=str(out_file),
-                    width=1024,
-                    height=576,
-                    steps=2,
-                    cfg_scale=1.0,
-                    reference_image_paths=[ref1, ref2],
-                    seed=42,
-                )
+            saved = engine.generate_image(
+                prompt="a quiet studio",
+                output_file_path=str(out_file),
+                width=1024,
+                height=576,
+                steps=2,
+                cfg_scale=1.0,
+                reference_image_paths=[ref1, ref2],
+                seed=42,
+            )
 
             self.assertTrue(Path(saved).is_file())
             encoded_sizes = [

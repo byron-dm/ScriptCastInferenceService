@@ -26,7 +26,6 @@ from app.utils.io_utils import (
 )
 from app.utils.seeding import resolve_seed
 from app.utils.torch_utils import OffloadedWeights, flush_vram
-from app.utils.upscale import maybe_upscale_image
 
 logger = logging.getLogger(__name__)
 
@@ -309,9 +308,6 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
         reference_image_paths: list[str] | None = None,
         seed: int | None = None,
         negative_prompt: str | None = None,
-        upscale: bool = False,
-        upscale_width: int | None = None,
-        upscale_height: int | None = None,
     ) -> str:
         if not prompt or not prompt.strip():
             raise ValueError("prompt cannot be empty")
@@ -369,14 +365,6 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
                     prompt_cache=self._prompt_cache,
                 )
 
-            image = maybe_upscale_image(
-                image=image,
-                upscale=upscale,
-                upscale_width=upscale_width,
-                upscale_height=upscale_height,
-                models_dir=settings.MODELS_DIR,
-                device=self._device,
-            )
             write_image_atomically(dest_path, image)
 
         return str(dest_path)
