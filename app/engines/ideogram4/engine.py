@@ -1,8 +1,15 @@
-﻿from app.config import settings
+﻿import logging
+from pathlib import Path
+import threading
+from typing import Any
+
+import torch
+
+from app.config import settings
 from app.engines.base import BaseInferenceEngine, ImageProducer
-from app.engines.flux3_klein.flux3_klein import load_flux2_vae
 from app.engines.ideogram4.ideogram4_arch import Ideogram4Transformer, sample_ideogram4
-from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder
+from app.engines.shared.flux2_vae import load_flux2_vae
+from app.engines.shared.qwen3vl import Qwen3VLTextEncoder
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
     download_hf_artifacts,
@@ -11,22 +18,15 @@ from app.utils.io_utils import (
     validate_image_dimensions,
     write_image_atomically,
 )
+from app.utils.quant.w4a8_quant import load_w4a8_quant_checkpoint
 from app.utils.seeding import resolve_seed
 from app.utils.torch_utils import flush_vram
-from app.utils.w4a8_quant import load_w4a8_quant_checkpoint
-from pathlib import Path
-from typing import Any
-import logging
-import threading
-import torch
-
 
 logger = logging.getLogger(__name__)
 
 
-
 class Ideogram4Engine(BaseInferenceEngine, ImageProducer):
-    """Ideogram 4.6 T2I engine using W4A8/W6A8 ConvRot DiT, Qwen3-VL-8B GGUF, and FLUX.2 VAE."""
+    """Ideogram 4.6 T2I/I2I engine using W4A8/W6A8 ConvRot DiT, Qwen3-VL-8B GGUF, and FLUX.2 VAE."""
 
     DIMENSION_MINIMUM = 512
     DIMENSION_MULTIPLE = 64
@@ -170,4 +170,3 @@ class Ideogram4Engine(BaseInferenceEngine, ImageProducer):
                 )
             write_image_atomically(dest_path, image)
         return str(dest_path)
-

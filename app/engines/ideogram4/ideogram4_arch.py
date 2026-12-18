@@ -3,7 +3,6 @@ import math
 import time
 from typing import Any, cast
 
-from einops import rearrange
 import numpy as np
 from PIL import Image
 import scipy.ndimage
@@ -11,7 +10,8 @@ import torch
 import torch.nn as nn
 from torch.nn import functional
 
-from app.engines.qwen_image.text_encoder import Qwen3VLTextEncoder
+from app.engines.shared.flux2_vae import decode_flux2_latents, encode_flux2_latent
+from app.engines.shared.qwen3vl import Qwen3VLTextEncoder
 from app.utils.torch_utils import RMSNorm, flush_vram
 
 logger = logging.getLogger(__name__)
@@ -420,64 +420,6 @@ class Ideogram4Transformer(nn.Module):
         out = self.final_layer(h[:, l_cond:], adaln_input)
         return -self._tokens_to_img(out, gh, gw)
 
-
-def _flux2_bn_stats(vae: Any, device: str) -> tuple[torch.Tensor, torch.Tensor] | None:
-    bn = getattr(vae, "bn", None)
-    if bn is None:
-        return None
-    mean = bn.running_mean.view(1, -1, 1, 1).to(device=device, dtype=torch.float32)
-    std = torch.sqrt(
-        bn.running_var.view(1, -1, 1, 1).to(device=device, dtype=torch.float32)
-        + getattr(bn, "eps", 1e-4)
-    )
-    return mean, std
-
-
-def _encode_flux2_latent(
-    vae: Any,
-    image: Image.Image,
-    device: str,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Encode an RGB PIL image into a normalized 128-channel FLUX.2 latent [1, 128, H/16, W/16]."""
-    params = list(vae.parameters())
-    vae_dtype = params[0].dtype if params else torch.float32
-    arr = (
-        torch.from_numpy(np.array(image.convert("RGB"), dtype=np.float32))
-        .permute(2, 0, 1)
-        .unsqueeze(0)
-        .to(device=device, dtype=vae_dtype)
-        / 127.5
-        - 1.0
-    )
-    lat = vae.encode(arr)
-    if hasattr(lat, "latent_dist"):
-        lat = lat.latent_dist.mode()
-    if lat.shape[1] == 32:
-        lat = rearrange(lat, "b c (h ph) (w pw) -> b (c ph pw) h w", ph=2, pw=2)
-    stats = _flux2_bn_stats(vae, device)
-    if stats is not None:
-        mean, std = stats
-        lat = (lat.float() - mean) / std
-    return lat.to(dtype=dtype)
-
-
-def _decode_flux2_latents(vae: Any, latents: torch.Tensor, device: str) -> Image.Image:
-    z = latents.float()
-    stats = _flux2_bn_stats(vae, device)
-    if stats is not None:
-        mean, std = stats
-        z = z * std + mean
-    if z.shape[1] == 128 and hasattr(vae, "post_quant_conv"):
-        z = rearrange(z, "b (c ph pw) h w -> b c (h ph) (w pw)", ph=2, pw=2)
-    params = list(vae.parameters())
-    vae_dtype = params[0].dtype if params else torch.float32
-    decoded = vae.decode(z.to(vae_dtype))
-    if hasattr(decoded, "sample"):
-        decoded = decoded.sample
-    decoded = ((decoded.float().clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8)
-    return Image.fromarray(decoded[0].permute(1, 2, 0).cpu().numpy())
-
 def sample_ideogram4(
     transformer: Ideogram4Transformer,
     text_encoder: Qwen3VLTextEncoder,
@@ -503,7 +445,7 @@ def sample_ideogram4(
         logger.info("Ideogram 4.6 [1/4]: encoding %d reference image(s) with FLUX.2 VAE...", len(refs))
         vae.to(device=device)
         try:
-            encoded_refs = [_encode_flux2_latent(vae, img, device, dtype) for img in refs]
+            encoded_refs = [encode_flux2_latent(vae, img, device, dtype) for img in refs]
         finally:
             vae.to("cpu")
             flush_vram()
@@ -550,7 +492,7 @@ def sample_ideogram4(
     logger.info("Ideogram 4.6 [4/4]: decoding latents with FLUX.2 VAE...")
     vae.to(device=device)
     try:
-        image = _decode_flux2_latents(vae, latents, device)
+        image = decode_flux2_latents(vae, latents, device)
     finally:
         vae.to("cpu")
         flush_vram()

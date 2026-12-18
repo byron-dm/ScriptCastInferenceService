@@ -9,7 +9,7 @@ import torch.nn as nn
 from torch.nn import functional
 from transformers import AutoTokenizer
 
-from app.utils.gguf_quant import (
+from app.utils.quant.gguf_quant import (
     GGUFEmbedding,
     GGUFLinear,
     dequantize_gguf_tensor,

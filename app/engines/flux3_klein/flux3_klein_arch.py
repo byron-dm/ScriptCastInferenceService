@@ -6,14 +6,18 @@ import time
 from typing import Any
 
 from einops import rearrange
-import numpy as np
 from PIL import Image
 import torch
 import torch.nn as nn
 from torch.nn import functional
 
 from app.config import settings
-from app.utils.convrot_quant import int8_matmul_enabled
+from app.engines.shared.flux2_vae import (
+    flux2_vae_dtype,
+    decode_flux2_latents,
+    encode_flux2_latent,
+)
+from app.utils.quant.convrot_quant import int8_matmul_enabled
 from app.utils.torch_utils import (
     OffloadedWeights,
     RMSNorm,
@@ -611,20 +615,6 @@ def get_flux3_schedule(num_steps: int, shift: float = 1.15) -> list[float]:
     return shifted.tolist()
 
 
-def _vae_dtype(vae: Any) -> torch.dtype:
-    params = list(vae.parameters())
-    return params[0].dtype if params else torch.float32
-
-
-def _vae_bn_stats(vae: Any, device: str) -> tuple[torch.Tensor, torch.Tensor] | None:
-    bn = getattr(vae, "bn", None)
-    if bn is None:
-        return None
-    mean = bn.running_mean.view(1, -1, 1, 1).to(device=device, dtype=torch.float32)
-    var = bn.running_var.view(1, -1, 1, 1).to(device=device, dtype=torch.float32)
-    return mean, torch.sqrt(var + getattr(bn, "eps", 1e-4))
-
-
 def _fit_reference_dimensions(
     orig_w: int,
     orig_h: int,
@@ -651,45 +641,7 @@ def encode_reference_latent(
         resized = image.resize((ref_w, ref_h), Image.Resampling.LANCZOS)
     else:
         resized = image
-
-    arr = (
-        torch.from_numpy(np.array(resized, dtype="float32"))
-        .permute(2, 0, 1)
-        .unsqueeze(0)
-        .to(device=device, dtype=_vae_dtype(vae))
-        / 127.5
-        - 1.0
-    )
-    lat = vae.encode(arr)
-    if hasattr(lat, "latent_dist"):
-        lat = lat.latent_dist.mode()
-    if lat.shape[1] == 32:
-        lat = rearrange(lat, "b c (h ph) (w pw) -> b (c ph pw) h w", ph=2, pw=2)
-    stats = _vae_bn_stats(vae, device)
-    if stats is not None:
-        mean, std = stats
-        lat = (lat.float() - mean) / std
-    return lat.to(dtype=dtype)
-
-
-def decode_latents_to_image(vae: Any, latents: torch.Tensor, device: str) -> Image.Image:
-    z = latents.float()
-    stats = _vae_bn_stats(vae, device)
-    if stats is not None:
-        mean, std = stats
-        z = z * std + mean
-    if z.shape[1] == 128 and hasattr(vae, "post_quant_conv"):
-        z = rearrange(z, "b (c ph pw) h w -> b c (h ph) (w pw)", ph=2, pw=2)
-    decoded = vae.decode(z.to(_vae_dtype(vae)))
-    if hasattr(decoded, "sample"):
-        decoded = decoded.sample
-    if not bool(torch.isfinite(decoded).all()):
-        logger.warning(
-            "VAE produced non-finite values (the image may be black). "
-            "Set FLUX3_VAE_DTYPE = \"fp32\" in app/config.py and restart the service."
-        )
-    decoded = ((decoded.float().clamp(-1.0, 1.0) + 1.0) * 127.5).round().to(torch.uint8)
-    return Image.fromarray(decoded[0].permute(1, 2, 0).cpu().numpy())
+    return encode_flux2_latent(vae, resized, device, dtype)
 
 
 def _predict_velocity(
@@ -744,7 +696,7 @@ def sample_flux3_klein(
     n_tokens = n_img_tokens * (1 + len(ref_images)) + 512
     margin = _activation_margin(n_tokens)
     vae_need = (vae_offload.nbytes if vae_offload is not None else 0) + (
-        width * height * VAE_BYTES_PER_PIXEL * _vae_dtype(vae).itemsize // 4
+        width * height * VAE_BYTES_PER_PIXEL * flux2_vae_dtype(vae).itemsize // 4
     )
 
     def evict_text() -> None:
@@ -886,10 +838,10 @@ def sample_flux3_klein(
         torch.cuda.reset_peak_memory_stats()
         logger.info(
             "FLUX 3 Klein [4/4]: VAE ready in %.2fs (dtype=%s, free=%.2f GiB, estimated need=%.2f GiB)",
-            time.perf_counter() - t_dec, _vae_dtype(vae), free_vram_bytes() / GIB, vae_need / GIB,
+            time.perf_counter() - t_dec, flux2_vae_dtype(vae), free_vram_bytes() / GIB, vae_need / GIB,
         )
     t_dec = time.perf_counter()
-    image = decode_latents_to_image(vae, latents, device)
+    image = decode_flux2_latents(vae, latents, device)
     if cuda:
         torch.cuda.synchronize()
         logger.info(

@@ -6,7 +6,6 @@ import threading
 from typing import Any
 
 from safetensors import safe_open
-from safetensors.torch import load_file
 import torch
 
 from app.config import settings
@@ -15,7 +14,7 @@ from app.engines.flux3_klein.flux3_klein_arch import (
     Flux3KleinTransformer,
     sample_flux3_klein,
 )
-from app.utils.convrot_quant import enable_int8_matmul, load_comfy_quant_checkpoint
+from app.engines.shared.flux2_vae import load_flux2_vae
 from app.utils.io_utils import (
     SUPPORTED_IMAGE_EXTENSIONS,
     download_hf_artifacts,
@@ -24,125 +23,12 @@ from app.utils.io_utils import (
     validate_image_dimensions,
     write_image_atomically,
 )
+from app.utils.quant.convrot_quant import enable_int8_matmul, load_comfy_quant_checkpoint
 from app.utils.seeding import resolve_seed
 from app.utils.torch_utils import OffloadedWeights, flush_vram
 
 logger = logging.getLogger(__name__)
 
-
-def _convert_comfy_flux2_vae_to_diffusers(
-    sd: dict[str, torch.Tensor],
-    target_keys: set[str],
-) -> dict[str, torch.Tensor]:
-    if any(k.startswith("encoder.down_blocks.") for k in sd):
-        return sd
-
-    conv_map: list[tuple[str, str]] = [
-        ("nin_shortcut", "conv_shortcut"),
-        ("norm_out", "conv_norm_out"),
-        ("mid.attn_1.", "mid_block.attentions.0."),
-        ("encoder.quant_conv.", "quant_conv."),
-        ("decoder.post_quant_conv.", "post_quant_conv."),
-    ]
-    for i in range(4):
-        for j in range(2):
-            conv_map.append(
-                (
-                    f"encoder.down.{i}.block.{j}.",
-                    f"encoder.down_blocks.{i}.resnets.{j}.",
-                )
-            )
-        if i < 3:
-            conv_map.append(
-                (f"down.{i}.downsample.", f"down_blocks.{i}.downsamplers.0.")
-            )
-            conv_map.append(
-                (f"up.{3 - i}.upsample.", f"up_blocks.{i}.upsamplers.0.")
-            )
-        for j in range(3):
-            conv_map.append(
-                (
-                    f"decoder.up.{3 - i}.block.{j}.",
-                    f"decoder.up_blocks.{i}.resnets.{j}.",
-                )
-            )
-    for i in range(2):
-        conv_map.append((f"mid.block_{i + 1}.", f"mid_block.resnets.{i}."))
-
-    attn_suffix_map: tuple[tuple[str, str], ...] = (
-        ("norm.", "group_norm."),
-        ("q.", "to_q."),
-        ("k.", "to_k."),
-        ("v.", "to_v."),
-        ("proj_out.", "to_out.0."),
-    )
-
-    converted: dict[str, torch.Tensor] = {}
-    for orig_key, tensor in sd.items():
-        new_key = orig_key
-        for sd_part, hf_part in conv_map:
-            new_key = new_key.replace(sd_part, hf_part)
-
-        marker = "mid_block.attentions.0."
-        if marker in new_key:
-            prefix, suffix = new_key.split(marker, 1)
-            for sd_part, hf_part in attn_suffix_map:
-                if suffix.startswith(sd_part):
-                    suffix = hf_part + suffix[len(sd_part):]
-                    break
-            new_key = prefix + marker + suffix
-
-            if new_key.endswith(".weight") and any(
-                tag in new_key for tag in (".to_q.", ".to_k.", ".to_v.", ".to_out.0.")
-            ):
-                if tensor.ndim == 4 and tensor.shape[-2:] == (1, 1):
-                    tensor = tensor.squeeze(-1).squeeze(-1)
-
-        if new_key in target_keys:
-            converted[new_key] = tensor
-
-    return converted
-
-
-def load_flux2_vae(vae_path: Path, device: str, dtype: torch.dtype | None = None) -> Any:
-    """Load the FLUX 2 VAE checkpoint with ComfyUI-to-Diffusers key conversion."""
-    diffusers_mod = importlib.import_module("diffusers")
-    vae_cls = getattr(
-        diffusers_mod,
-        "AutoencoderKLFlux2",
-        diffusers_mod.AutoencoderKL,
-    )
-    vae = vae_cls()
-    raw_vae_sd = {
-        k: v.to(dtype=torch.float32) if v.is_floating_point() else v
-        for k, v in load_file(str(vae_path), device="cpu").items()
-    }
-    vae_sd = _convert_comfy_flux2_vae_to_diffusers(
-        raw_vae_sd, set(vae.state_dict().keys())
-    )
-    missing, unexpected = vae.load_state_dict(
-        vae_sd, strict=False, assign=True
-    )
-    if missing or unexpected:
-        logger.warning(
-            "FLUX 2 VAE state_dict mismatch: missing=%s unexpected=%s",
-            missing,
-            unexpected,
-        )
-    if dtype is None:
-        dtype = {
-            "fp16": torch.float16,
-            "bf16": torch.bfloat16,
-            "fp32": torch.float32,
-        }.get(str(settings.FLUX3_VAE_DTYPE).strip().lower(), torch.float16)
-    if device != "cuda":
-        dtype = torch.float32
-    vae.to(device="cpu", dtype=dtype)
-    if hasattr(vae, "bn"):
-        vae.bn.float()
-    vae.eval()
-    logger.info("FLUX 2 VAE dtype: %s", dtype)
-    return vae
 
 def _rebuild_rope_modules(model: torch.nn.Module) -> None:
     # Rotary inv_freq buffers are omitted from checkpoints and left uninitialized after to_empty().

@@ -8,7 +8,7 @@ import torch
 
 from app.engines.ideogram4.engine import Ideogram4Engine
 from app.engines.ideogram4.ideogram4_arch import ideogram4_sigmas
-from app.utils.w4a8_quant import unpack_w4a8_codes
+from app.utils.quant.w4a8_quant import unpack_w4a8_codes
 
 
 class TestIdeogram4Engine(unittest.TestCase):

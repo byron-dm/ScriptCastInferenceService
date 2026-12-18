@@ -9,7 +9,7 @@ import torch
 
 from app.engines.qwen_image.dit import QwenImage21Transformer
 from app.engines.qwen_image.engine import QwenImageEngine
-from app.utils.gguf_quant import GGUFLinear
+from app.utils.quant.gguf_quant import GGUFLinear
 
 
 def _save_test_image(path: Path, width: int, height: int) -> str:

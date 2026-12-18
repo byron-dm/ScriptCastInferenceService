@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional
 
-from app.utils.convrot_quant import (
+from app.utils.quant.convrot_quant import (
     ConvRotInt8Linear,
     apply_convrot,
     int8_matmul_enabled,
