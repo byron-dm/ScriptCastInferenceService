@@ -8,6 +8,7 @@ from app.engines.qwen_image import QwenImageEngine
 from app.engines.stable_audio import StableAudioEngine
 from app.engines.tangoflux import TangoFluxEngine
 from app.engines.upscaler import SpandrelUpscalerEngine
+from app.engines.ideogram4.engine import Ideogram4Engine
 
 T = TypeVar("T")
 
@@ -22,6 +23,7 @@ class EngineManager:
             "breeze": BreezeEngine(),
             "omnivoice": OmniVoiceEngine(),
             "flux3-klein": Flux3KleinEngine(),
+            "ideogram4": Ideogram4Engine(),
             "qwen-image": QwenImageEngine(),
             "spandrel": SpandrelUpscalerEngine(),
         }

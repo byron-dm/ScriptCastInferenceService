@@ -8,7 +8,7 @@ import torch
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Local Audio & Image Inference Service"
+        description="Local Audio & Image Inference Service",
     )
     default_base = Path(__file__).resolve().parent.parent
     default_cache = default_base / "models"
@@ -101,8 +101,12 @@ class Settings:
 
         self.FLUX3_MODEL_DIR: Path = self.MODELS_DIR / "flux3-klein"
         self.FLUX3_REPO_ID: str = "black-forest-labs/flux-3-image-klein-comfy"
-        self.FLUX3_UNET_HF_PATH: str = "diffusion_models/flux3-image-klein-int8-convrot.safetensors"
-        self.FLUX3_TEXT_ENCODER_HF_PATH: str = "text_encoders/qwen3vl_4b_int8_convrot.safetensors"
+        self.FLUX3_UNET_HF_PATH: str = (
+            "diffusion_models/flux3-image-klein-int8-convrot.safetensors"
+        )
+        self.FLUX3_TEXT_ENCODER_HF_PATH: str = (
+            "text_encoders/qwen3vl_4b_int8_convrot.safetensors"
+        )
         self.FLUX3_VAE_HF_PATH: str = "vae/flux2-vae.safetensors"
 
         self.FLUX3_UNET_FILENAME: str = "flux3-image-klein-int8-convrot.safetensors"
@@ -119,6 +123,12 @@ class Settings:
         self.FLUX3_INT8_MATMUL: bool = True
         # Dtype of the FLUX.2 VAE on the GPU: "fp16" (like ComfyUI), "bf16" or "fp32".
         self.FLUX3_VAE_DTYPE: str = "fp16"
+
+        # --- Ideogram 4.6 T2I ---
+        self.IDEOGRAM4_MODEL_DIR: Path = self.MODELS_DIR / "ideogram4"
+        self.IDEOGRAM4_REPO_ID: str = "tsolful/Ideogram_4.6_INT4tailmixGPTQ"
+        self.IDEOGRAM4_UNET_HF_PATH: str = "ideogram_4.6_W4A8tailmix_GPTQ.safetensors"
+        self.IDEOGRAM4_UNET_FILENAME: str = "ideogram_4.6_W4A8tailmix_GPTQ.safetensors"
 
         # --- Qwen Image 2.1 Turbo ---
         self.QWEN_IMAGE_MODEL_DIR: Path = self.MODELS_DIR / "qwen-image-2.1-turbo"
@@ -140,5 +150,6 @@ class Settings:
         os.environ["HUGGINGFACE_HUB_CACHE"] = str(self.MODELS_DIR)
         if self.HF_TOKEN:
             os.environ["HF_TOKEN"] = self.HF_TOKEN
+
 
 settings = Settings()

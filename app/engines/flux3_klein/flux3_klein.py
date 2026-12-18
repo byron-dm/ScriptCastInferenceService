@@ -104,6 +104,46 @@ def _convert_comfy_flux2_vae_to_diffusers(
     return converted
 
 
+def load_flux2_vae(vae_path: Path, device: str, dtype: torch.dtype | None = None) -> Any:
+    """Load the FLUX 2 VAE checkpoint with ComfyUI-to-Diffusers key conversion."""
+    diffusers_mod = importlib.import_module("diffusers")
+    vae_cls = getattr(
+        diffusers_mod,
+        "AutoencoderKLFlux2",
+        diffusers_mod.AutoencoderKL,
+    )
+    vae = vae_cls()
+    raw_vae_sd = {
+        k: v.to(dtype=torch.float32) if v.is_floating_point() else v
+        for k, v in load_file(str(vae_path), device="cpu").items()
+    }
+    vae_sd = _convert_comfy_flux2_vae_to_diffusers(
+        raw_vae_sd, set(vae.state_dict().keys())
+    )
+    missing, unexpected = vae.load_state_dict(
+        vae_sd, strict=False, assign=True
+    )
+    if missing or unexpected:
+        logger.warning(
+            "FLUX 2 VAE state_dict mismatch: missing=%s unexpected=%s",
+            missing,
+            unexpected,
+        )
+    if dtype is None:
+        dtype = {
+            "fp16": torch.float16,
+            "bf16": torch.bfloat16,
+            "fp32": torch.float32,
+        }.get(str(settings.FLUX3_VAE_DTYPE).strip().lower(), torch.float16)
+    if device != "cuda":
+        dtype = torch.float32
+    vae.to(device="cpu", dtype=dtype)
+    if hasattr(vae, "bn"):
+        vae.bn.float()
+    vae.eval()
+    logger.info("FLUX 2 VAE dtype: %s", dtype)
+    return vae
+
 def _rebuild_rope_modules(model: torch.nn.Module) -> None:
     # Rotary inv_freq buffers are omitted from checkpoints and left uninitialized after to_empty().
     for parent in model.modules():
@@ -173,8 +213,6 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
 
             unet_path, te_path, vae_path = self._ensure_artifacts()
             transformers_mod = importlib.import_module("transformers")
-            diffusers_mod = importlib.import_module("diffusers")
-
             dtype = torch.bfloat16 if self._device == "cuda" else torch.float32
 
             # 1) Qwen3-VL-4B INT8-ConvRot text encoder
@@ -225,40 +263,7 @@ class Flux3KleinEngine(BaseInferenceEngine, ImageProducer):
 
             # 3) FLUX 2 VAE in float32 with ComfyUI -> Diffusers key mapping
             logger.info("Loading FLUX 2 VAE...")
-            vae_cls = getattr(
-                diffusers_mod,
-                "AutoencoderKLFlux2",
-                diffusers_mod.AutoencoderKL,
-            )
-            vae = vae_cls()
-            raw_vae_sd = {
-                k: v.to(dtype=torch.float32) if v.is_floating_point() else v
-                for k, v in load_file(str(vae_path), device="cpu").items()
-            }
-            vae_sd = _convert_comfy_flux2_vae_to_diffusers(
-                raw_vae_sd, set(vae.state_dict().keys())
-            )
-            missing, unexpected = vae.load_state_dict(
-                vae_sd, strict=False, assign=True
-            )
-            if missing or unexpected:
-                logger.warning(
-                    "FLUX 2 VAE state_dict mismatch: missing=%s unexpected=%s",
-                    missing,
-                    unexpected,
-                )
-            vae_dtype = {
-                "fp16": torch.float16,
-                "bf16": torch.bfloat16,
-                "fp32": torch.float32,
-            }.get(str(settings.FLUX3_VAE_DTYPE).strip().lower(), torch.float16)
-            if self._device != "cuda":
-                vae_dtype = torch.float32
-            vae.to(device="cpu", dtype=vae_dtype)
-            if hasattr(vae, "bn"):
-                vae.bn.float()  # keep the latent normalization statistics in fp32
-            vae.eval()
-            logger.info("FLUX 2 VAE dtype: %s", vae_dtype)
+            vae = load_flux2_vae(vae_path, self._device)
 
             # 4) CPU master copies for cheap GPU upload/eviction (everything is on CPU here).
             transformer.setup_offload()

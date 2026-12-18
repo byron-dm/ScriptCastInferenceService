@@ -22,6 +22,35 @@ _int8_mm_ok = True
 def int8_matmul_enabled() -> bool:
     return bool(settings.FLUX3_INT8_MATMUL) and _int8_mm_ok and hasattr(torch, "_int_mm")
 
+def int8_mm_linear(
+    x: torch.Tensor,
+    weight_int8: torch.Tensor,
+    weight_scale: torch.Tensor,
+    orig_dtype: torch.dtype,
+    out_features: int,
+) -> torch.Tensor | None:
+    """Run W8A8 matmul via torch._int_mm. Returns None when shapes are unsupported."""
+    global _int8_mm_ok
+    lead = x.shape[:-1]
+    x2 = x.reshape(-1, x.shape[-1])
+    if x2.shape[0] <= 16 or x2.shape[-1] % 8 != 0 or out_features % 8 != 0:
+        return None
+    try:
+        x32 = x2.to(torch.float32, copy=True)
+        sx = x32.abs().amax(dim=-1, keepdim=True).clamp_(min=1e-6).div_(127.0)
+        xq = x32.div_(sx).round_().clamp_(-127, 127).to(torch.int8)
+        del x32
+        acc = torch._int_mm(xq, weight_int8.t())
+    except (RuntimeError, NotImplementedError) as exc:
+        logger.warning("torch._int_mm unavailable (%s); falling back to bf16 matmul.", exc)
+        _int8_mm_ok = False
+        return None
+
+    out = acc.to(torch.float32)
+    del acc
+    out.mul_(sx)
+    out.mul_(weight_scale.reshape(1, -1).to(device=out.device, dtype=torch.float32))
+    return out.to(orig_dtype).reshape(*lead, out_features)
 
 def _hadamard_matrix(
     size: int, device: torch.device, dtype: torch.dtype
@@ -120,30 +149,12 @@ class ConvRotInt8Linear(_Int8QuantModuleBase):
 
     def _forward_int8(self, x: torch.Tensor, orig_dtype: torch.dtype) -> torch.Tensor | None:
         """W8A8 path using torch._int_mm. Returns None when it cannot be used."""
-        global _int8_mm_ok
-        lead = x.shape[:-1]
-        x2 = x.reshape(-1, x.shape[-1])
-        if x2.shape[0] <= 16 or x2.shape[-1] % 8 != 0 or self.out_features % 8 != 0:
+        out = int8_mm_linear(x, self.weight, self.weight_scale, orig_dtype, self.out_features)
+        if out is None:
             return None
-        try:
-            x32 = x2.to(torch.float32, copy=True)
-            sx = x32.abs().amax(dim=-1, keepdim=True).clamp_(min=1e-6).div_(127.0)
-            xq = x32.div_(sx).round_().clamp_(-127, 127).to(torch.int8)
-            del x32
-            acc = torch._int_mm(xq, self.weight.t())
-        except (RuntimeError, NotImplementedError) as exc:
-            logger.warning("torch._int_mm unavailable (%s); falling back to bf16 matmul.", exc)
-            _int8_mm_ok = False
-            return None
-
-        out = acc.to(torch.float32)
-        del acc
-        out.mul_(sx)
-        out.mul_(self.weight_scale.reshape(1, -1).to(device=out.device, dtype=torch.float32))
-        out = out.to(orig_dtype)
         if self.bias is not None:
             out = out + self.bias.to(orig_dtype)
-        return out.reshape(*lead, self.out_features)
+        return out
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype

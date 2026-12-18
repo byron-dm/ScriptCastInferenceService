@@ -29,9 +29,16 @@ class _Qwen3VLTokenizerWrapper:
     VISION_END_ID = 151653
 
     def __init__(self) -> None:
-        self._tok: Any = AutoTokenizer.from_pretrained(self.TOKENIZER_ID)
+        try:
+            self._tok: Any = AutoTokenizer.from_pretrained(
+                self.TOKENIZER_ID,
+                local_files_only=True,
+            )
+        except OSError:
+            self._tok = AutoTokenizer.from_pretrained(self.TOKENIZER_ID)
 
-    def _encode_str(self, text: str) -> list[int]:
+    def encode_text(self, text: str) -> list[int]:
+        """Encode plain text into token IDs without special tokens."""
         if not text:
             return []
         return list(self._tok.encode(text, add_special_tokens=False))
@@ -41,17 +48,17 @@ class _Qwen3VLTokenizerWrapper:
     ) -> tuple[list[int], list[tuple[int, int]], int]:
         """Build Qwen-Image 2.1 token sequence matching ComfyUI qwen_image21.py (T2I_TEMPLATE)."""
         system_turn = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n"
-        ids = self._encode_str(system_turn)
+        ids = self.encode_text(system_turn)
 
         second_im_start = len(ids)
-        ids.extend(self._encode_str("<|im_start|>user\n"))
+        ids.extend(self.encode_text("<|im_start|>user\n"))
 
         image_spans: list[tuple[int, int]] = []
         if image_token_counts:
             for idx, count in enumerate(image_token_counts):
                 if idx > 0:
-                    ids.extend(self._encode_str(" "))
-                ids.extend(self._encode_str(f"<image{idx + 1}>"))
+                    ids.extend(self.encode_text(" "))
+                ids.extend(self.encode_text(f"<image{idx + 1}>"))
                 ids.append(self.VISION_START_ID)
                 span_start = len(ids)
                 ids.extend([self.IMAGE_PAD_ID] * count)
@@ -59,7 +66,7 @@ class _Qwen3VLTokenizerWrapper:
                 image_spans.append((span_start, span_end))
                 ids.append(self.VISION_END_ID)
 
-        ids.extend(self._encode_str(f"{prompt}<|im_end|>\n<|im_start|>assistant\n"))
+        ids.extend(self.encode_text(f"{prompt}<|im_end|>\n<|im_start|>assistant\n"))
         return ids, image_spans, second_im_start
 
 
@@ -422,7 +429,7 @@ class Qwen3VLTextEncoder(nn.Module):
 
         inv_freq_exp = inv_freq[None, :, None].expand(3, -1, 1)
         pos_exp = position_ids[:, None, :].float()
-        frequencies = (inv_freq_exp @ pos_exp).transpose(1, 2)  # [3, N, 64]
+        frequencies = (inv_freq_exp @ pos_exp).transpose(1, 2)
 
         frequencies_inter = frequencies[0].clone()
         for axis_idx, offset in ((1, 1), (2, 2)):
@@ -430,10 +437,72 @@ class Qwen3VLTextEncoder(nn.Module):
             idx = slice(offset, length, 3)
             frequencies_inter[..., idx] = frequencies[axis_idx, ..., idx]
 
-        emb = torch.cat((frequencies_inter, frequencies_inter), dim=-1)  # [N, 128]
+        emb = torch.cat((frequencies_inter, frequencies_inter), dim=-1)
         cos = emb.cos().unsqueeze(0).unsqueeze(0)
         sin = emb.sin().unsqueeze(0).unsqueeze(0)
         return cos, sin
+
+    def _run_transformer_blocks(
+        self,
+        input_ids: torch.Tensor,
+        torch_device: torch.device,
+        dtype: torch.dtype,
+        image_spans: list[tuple[int, int]],
+        vision_embeds_list: list[torch.Tensor],
+        deepstack_per_image: list[list[torch.Tensor]],
+        image_grids: list[tuple[int, int, int]],
+        tap_layers: tuple[int, ...] | None = None,
+    ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        use_cuda = torch_device.type == "cuda"
+        tap_set = set(tap_layers) if tap_layers else set()
+        captured: dict[int, torch.Tensor] = {}
+
+        full_on_gpu = False
+        if use_cuda:
+            free_bytes, _ = torch.cuda.mem_get_info(torch_device)
+            full_on_gpu = free_bytes > int(4.3 * (1024 ** 3))
+
+        try:
+            if full_on_gpu:
+                self.to(torch_device)
+            elif use_cuda:
+                self.token_embd.to(torch_device)
+
+            hidden = self.token_embd(input_ids).to(dtype=dtype)
+            if use_cuda and not full_on_gpu:
+                self.token_embd.to("cpu")
+
+            for (start, end), v_emb in zip(image_spans, vision_embeds_list):
+                hidden[:, start:end, :] = v_emb.to(device=torch_device, dtype=dtype)
+
+            position_ids = self._build_multimodal_rope_position_ids(
+                hidden.shape[1], image_spans, image_grids, torch_device
+            )
+            cos, sin = self._compute_interleaved_multimodal_rope(position_ids, torch_device)
+
+            for layer_idx, blk in enumerate(self.blocks):
+                assert isinstance(blk, _Qwen3VLDecoderBlock)
+                if (layer_idx + 1) in tap_set:
+                    captured[layer_idx + 1] = hidden.detach().to("cpu", dtype=dtype)
+                if use_cuda and not full_on_gpu:
+                    blk.to(torch_device)
+                try:
+                    hidden = blk(hidden, cos, sin)
+                finally:
+                    if use_cuda and not full_on_gpu:
+                        blk.to("cpu")
+
+                if deepstack_per_image and layer_idx < 3:
+                    for (start, end), ds_list in zip(image_spans, deepstack_per_image):
+                        hidden[:, start:end, :] = hidden[:, start:end, :] + ds_list[layer_idx].to(
+                            device=torch_device, dtype=dtype
+                        )
+
+            return hidden, captured
+        finally:
+            if use_cuda:
+                self.to("cpu")
+                torch.cuda.empty_cache()
 
     @torch.inference_mode()
     def encode(
@@ -479,50 +548,15 @@ class Qwen3VLTextEncoder(nn.Module):
         )
         input_ids = torch.tensor([token_ids], dtype=torch.long, device=torch_device)
 
-        full_on_gpu = False
-        if use_cuda:
-            free_bytes, _ = torch.cuda.mem_get_info(torch_device)
-            full_on_gpu = free_bytes > int(4.3 * (1024 ** 3))
-
-        try:
-            if full_on_gpu:
-                self.to(torch_device)
-            elif use_cuda:
-                self.token_embd.to(torch_device)
-
-            hidden = self.token_embd(input_ids).to(dtype=dtype)
-            if use_cuda and not full_on_gpu:
-                self.token_embd.to("cpu")
-
-            for (start, end), v_emb in zip(image_spans, vision_embeds_list):
-                hidden[:, start:end, :] = v_emb.to(device=torch_device, dtype=dtype)
-
-            position_ids = self._build_multimodal_rope_position_ids(
-                hidden.shape[1], image_spans, image_grids, torch_device
-            )
-            cos, sin = self._compute_interleaved_multimodal_rope(position_ids, torch_device)
-
-            for layer_idx, blk in enumerate(self.blocks):
-                assert isinstance(blk, _Qwen3VLDecoderBlock)
-                if use_cuda and not full_on_gpu:
-                    blk.to(torch_device)
-                try:
-                    hidden = blk(hidden, cos, sin)
-                finally:
-                    if use_cuda and not full_on_gpu:
-                        blk.to("cpu")
-
-                if deepstack_per_image and layer_idx < 3:
-                    for (start, end), ds_list in zip(image_spans, deepstack_per_image):
-                        hidden[:, start:end, :] = hidden[:, start:end, :] + ds_list[layer_idx].to(
-                            device=torch_device, dtype=dtype
-                        )
-
-            out = hidden
-        finally:
-            if use_cuda:
-                self.to("cpu")
-                torch.cuda.empty_cache()
+        out, _ = self._run_transformer_blocks(
+            input_ids=input_ids,
+            torch_device=torch_device,
+            dtype=dtype,
+            image_spans=image_spans,
+            vision_embeds_list=vision_embeds_list,
+            deepstack_per_image=deepstack_per_image,
+            image_grids=image_grids,
+        )
 
         keep = torch.ones(out.shape[1], dtype=torch.bool)
         keep[:second_im_start] = False
@@ -539,3 +573,32 @@ class Qwen3VLTextEncoder(nn.Module):
             self._last_cache_embed = result.detach().cpu()
 
         return result, image_slots
+
+    @torch.inference_mode()
+    def encode_taps(
+        self,
+        prompt: str,
+        tap_layers: tuple[int, ...],
+        device: str,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Encode prompt and concatenate specified hidden-state layers into [1, seq_len, 4096 * len(tap_layers)]."""
+        torch_device = torch.device(device)
+        formatted = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+        token_ids = self.tokenizer.encode_text(formatted)
+        input_ids = torch.tensor([token_ids], dtype=torch.long, device=torch_device)
+
+        _, captured = self._run_transformer_blocks(
+            input_ids=input_ids,
+            torch_device=torch_device,
+            dtype=dtype,
+            image_spans=[],
+            vision_embeds_list=[],
+            deepstack_per_image=[],
+            image_grids=[],
+            tap_layers=tap_layers,
+        )
+
+        ordered = torch.stack([captured[idx] for idx in sorted(tap_layers)], dim=1)
+        b, n, seq, h = ordered.shape
+        return ordered.permute(0, 2, 3, 1).reshape(b, seq, h * n).to(device=torch_device, dtype=dtype)
